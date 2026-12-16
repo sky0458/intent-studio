@@ -112,7 +112,7 @@ import StudioCore
     model.edit { $0.draft = "界面布局"; $0.prompt = "示例" }
     model.editReason("初稿")
     try model.commit()
-    for page in [Page.draft, .history, .library] {
+    for page in [Page.draft, .history, .library, .collaboration] {
         model.show(page)
         hosting.rootView = StudioWindow(session: model)
         hosting.layoutSubtreeIfNeeded()
@@ -120,4 +120,46 @@ import StudioCore
         #expect(hosting.fittingSize.height.isFinite)
         #expect(model.page == page)
     }
+}
+
+@MainActor
+@Test func workspaceHandoffRemembersWhatWasPreparedReportedAndAdopted() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "intent-ui-handoff-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let session = try StudioSession(root: root)
+    try session.createIntent("上传标签", project: nil)
+    let material = try session.register(session.store.files.prepareText("不接受连续空格"),
+                                        title: "业务方提供的约束", source: "访谈", update: nil)
+    try session.attach(material)
+    session.edit { $0.prompt = "审查输入框"; $0.draft = "支持名称校验" }
+    session.editReason("首次保存")
+    try session.commit()
+    let saved = try #require(session.history.first)
+    session.edit { $0.prompt = "继续优化导出" }
+    var plan = HandoffPlan(revision: saved)
+    plan.purpose = .review
+    plan.materials[0].includeOriginal = true
+    let preview = try await session.compile(saved.id, plan: plan)
+    #expect(preview.run.request.contains("审查输入框") && !preview.run.request.contains("继续优化导出"))
+    try session.archive(preview)
+    #expect(session.page == .collaboration && session.activeHandoff == preview.run)
+    var input = ReceiptInput()
+    input.source = "人工验收"
+    input.result = "补充边界用例：首尾空格"
+    input.sentInput = .matchesPrepared
+    let result = try session.record(runID: preview.run.id, input: input)
+    #expect(!session.isAdopted(result.id))
+    #expect(try session.adopt(result: result, title: "有待采纳", excerpt: "首尾空格", selected: false))
+    #expect(!(try session.adopt(result: result, title: "不同标题", excerpt: "首尾空格", selected: true)))
+    let fresh = try StudioSession(root: root)
+    #expect(fresh.draft?.content.prompt == "继续优化导出")
+    #expect(fresh.draft?.content.notes.count == 1 && fresh.draft?.content.notes.last?.selected == false)
+    let match = try #require(fresh.store.search("边界用例").first)
+    fresh.visit(match)
+    #expect(fresh.page == .collaboration && fresh.activeReceipt == result)
+    #expect(fresh.history == [saved])
+    let output = root.appending(path: "Share")
+    try await fresh.writeHandoff(preview.run.id, to: output)
+    #expect(try Data(contentsOf: output.appending(path: "request.md")) == Data(preview.run.request.utf8))
+    #expect(try Data(contentsOf: output.appending(path: material.relativePath)) == Data("不接受连续空格".utf8))
 }

@@ -3,7 +3,10 @@ import Observation
 import SwiftUI
 import StudioCore
 
-enum Page: String { case draft, history, library }
+enum Page: String { case draft, history, library, collaboration }
+enum CollaborationDialog {
+    case prepare(Revision), receipt(UUID), adopt(HandoffReceipt)
+}
 enum Dialog: Identifiable {
     case project(Project?)
     case intent(UUID?, Intent?)
@@ -13,6 +16,7 @@ enum Dialog: Identifiable {
     case decision(Decision)
     case resume(Revision)
     case baseline(Revision)
+    case collaboration(CollaborationDialog)
 
     var id: String {
         switch self {
@@ -24,6 +28,7 @@ enum Dialog: Identifiable {
         case .decision: "decision"
         case .resume: "resume"
         case .baseline: "baseline"
+        case .collaboration: "collaboration"
         }
     }
 }
@@ -38,6 +43,10 @@ public final class StudioSession {
     private(set) var current: Intent?
     private(set) var draft: WorkingDraft?
     private(set) var history: [Revision] = []
+    var handoffList: [HandoffManifest] = []
+    var activeHandoff: HandoffRun?
+    var handoffReceipts: [HandoffReceipt] = []
+    var receiptID: UUID?
     private(set) var dirty = false
     var revisionID: UUID?
     var comparisonID: UUID?
@@ -115,6 +124,10 @@ public final class StudioSession {
         history = versions
         revisionID = revision ?? versions.first?.id
         comparisonID = nil
+        handoffList = []
+        activeHandoff = nil
+        handoffReceipts = []
+        receiptID = nil
         query = ""
         page = revision == nil ? .draft : .history
     }
@@ -128,6 +141,10 @@ public final class StudioSession {
     }
 
     func show(_ newPage: Page, material: UUID? = nil) {
+        if newPage == .collaboration {
+            attempt { try showHandoffs(runID: activeHandoff?.id) }
+            return
+        }
         attempt {
             try flush()
             if newPage == .library {
@@ -257,7 +274,7 @@ public final class StudioSession {
         panel.canChooseFiles = false
         panel.prompt = "导出到此处"
         panel.message = version.map { "仅导出 V\($0.number) 的快照和原件，包括保留但未选的摘录。" }
-            ?? "导出整个工作空间，包括全部项目、工作稿、版本和未引用的材料。"
+            ?? "导出全部工作稿、版本、材料、交接请求及人工登记的外部结果。分享前请检查隐私。"
         guard panel.runModal() == .OK, let parent = panel.url else { return }
         let tag = version.map { "V\($0.number)" } ?? "Workspace"
         let destination = parent.appending(path: "Intent-\(tag)-\(UUID().uuidString.prefix(8))")
@@ -310,10 +327,18 @@ public final class StudioSession {
     }
 
     func visit(_ result: Match) {
-        if let intent = result.intentID {
-            attempt { try select(intent, revision: result.kind == .revision ? result.id : nil) }
-        } else {
-            show(.library, material: result.id)
+        attempt {
+            switch result.kind {
+            case .material: show(.library, material: result.id)
+            case .draft, .revision:
+                guard let intent = result.intentID else { throw StudioError.missing }
+                try select(intent, revision: result.kind == .revision ? result.id : nil)
+            case .handoff, .receipt:
+                guard let intent = result.intentID else { throw StudioError.missing }
+                let id = result.kind == .handoff ? result.id : try store.receipt(result.id).runID
+                if current?.id != intent { try select(intent) }
+                try showHandoffs(runID: id, resultID: result.kind == .receipt ? result.id : nil)
+            }
         }
     }
 }

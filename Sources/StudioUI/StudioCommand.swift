@@ -8,33 +8,44 @@ public enum StudioCommand {
         let fm = FileManager.default
         let usage = StudioError.invalid("""
             IntentStudio --create-example <new-workspace>
+            IntentStudio --create-collaboration-example <new-workspace>
             IntentStudio --workspace <workspace> [--export-all <new-folder>]
             IntentStudio --workspace <workspace> --export-version <revision-uuid> <new-folder>
+            IntentStudio --workspace <workspace> --export-handoff <handoff-uuid> <new-folder>
             """)
-        if args.first == "--create-example" {
+        if args.first == "--create-example" || args.first == "--create-collaboration-example" {
             guard args.count == 2 else { throw usage }
             let root = URL(filePath: args[1], directoryHint: .isDirectory)
             guard !fm.fileExists(atPath: root.path) else { throw StudioError.invalid("示例必须使用全新的目录。") }
             try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            print(try createExample(root).uuidString)
+            let revision = try createExample(root)
+            if args.first == "--create-collaboration-example" {
+                print(revision.uuidString + " " + (try createCollaborationExample(root, from: revision).uuidString))
+            } else { print(revision.uuidString) }
             return true
         }
         if args.contains("--workspace"), args.last == "--workspace" { throw usage }
-        guard args.contains("--export-version") || args.contains("--export-all") else { return false }
+        let modes = ["--export-version", "--export-all", "--export-handoff"]
+        guard !Set(args).isDisjoint(with: modes) else { return false }
         guard args.first == "--workspace", args.count >= 4 else { throw usage }
         let root = URL(filePath: args[1], directoryHint: .isDirectory)
         guard fm.fileExists(atPath: root.appending(path: "workspace.sqlite").path) else { throw StudioError.missing }
         let id: UUID?
         let output: String
-        if args[2] == "--export-version", args.count == 5, let uuid = UUID(uuidString: args[3]) {
+        if ["--export-version", "--export-handoff"].contains(args[2]), args.count == 5, let uuid = UUID(uuidString: args[3]) {
             id = uuid
             output = args[4]
         } else if args[2] == "--export-all", args.count == 4 {
             id = nil
             output = args[3]
         } else { throw usage }
-        let session = try StudioSession(root: root)
-        try session.store.export(revisionID: id).write(to: URL(filePath: output, directoryHint: .isDirectory))
+        let session = try StudioStore(root: root)
+        let target = URL(filePath: output, directoryHint: .isDirectory)
+        if args[2] == "--export-handoff", let id {
+            try session.handoffArchive(id).write(to: target)
+        } else {
+            try session.export(revisionID: id).write(to: target)
+        }
         return true
     }
 
@@ -75,5 +86,27 @@ public enum StudioCommand {
         model.edit { $0.draft += "\n待确认：是否支持标签？" }
         try model.flush()
         return first.id
+    }
+
+    private static func createCollaborationExample(_ root: URL, from id: UUID) throws -> UUID {
+        let model = try StudioSession(root: root)
+        let revision = try model.store.revision(id)
+        var plan = HandoffPlan(revision: revision)
+        plan.purpose = .review
+        plan.focus = "检查空字符串和特殊符号"
+        plan.materials[0].includeText = true
+        plan.materials[0].includeOriginal = true
+        let preview = try model.store.prepareHandoff(id, plan: plan)
+        try model.archive(preview)
+        var input = ReceiptInput()
+        input.source = "合成验收 · 未调用外部服务"
+        input.sentInput = .changedText
+        input.sentText = "合成样例：只提供书名，不提供作者。\n"
+        input.result = "建议加入空字符串用例。\n此回复是合成样例。"
+        let receipt = try model.record(runID: preview.run.id, input: input)
+        let inserted = try model.adopt(result: receipt, title: "回归建议", excerpt: "建议加入空字符串用例。", selected: false)
+        let duplicate = try model.adopt(result: receipt, title: "不应重复", excerpt: "建议加入空字符串用例。", selected: false)
+        guard inserted, !duplicate else { throw StudioError.damaged("示例结果回流") }
+        return preview.run.id
     }
 }

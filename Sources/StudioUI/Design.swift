@@ -97,3 +97,15 @@ extension Decision.Status {
         }
     }
 }
+
+extension Match.Kind {
+    var symbol: String {
+        switch self {
+        case .material: "paperclip"
+        case .draft: "doc"
+        case .revision: "clock"
+        case .handoff: "arrow.up.document"
+        case .receipt: "arrow.down.document"
+        }
+    }
+}

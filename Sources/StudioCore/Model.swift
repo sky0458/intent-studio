@@ -53,6 +53,7 @@ public struct ContextNote: Codable, Identifiable, Equatable, Sendable {
     public var title = ""
     public var body = ""
     public var selected = true
+    public internal(set) var receiptOrigin: ReceiptOrigin?
     public init() {}
 }
 
@@ -118,7 +119,7 @@ public struct Revision: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct Match: Identifiable, Sendable {
-    public enum Kind: String, Sendable { case material, draft, revision }
+    public enum Kind: String, Sendable { case material, draft, revision, handoff, receipt }
     public let id: UUID
     public let intentID: UUID?
     public let kind: Kind

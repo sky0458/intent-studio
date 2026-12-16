@@ -56,7 +56,10 @@ struct HistoryView: View {
             Spacer()
             IconButton("复制此版上下文文本", "doc.on.doc") { model.copyContext(revision.content) }
             Button("设为正式基线") { model.dialog = .baseline(revision) }.disabled(revision.id == model.current?.baselineID)
-            Button("从此版继续") { model.dialog = .resume(revision) }.buttonStyle(.borderedProminent)
+            Button("从此版继续") { model.dialog = .resume(revision) }
+            Button { model.dialog = .collaboration(.prepare(revision)) } label: {
+                Label("编译交接", systemImage: "square.and.arrow.up")
+            }.buttonStyle(.borderedProminent)
         }.frame(height: 47).padding(.horizontal, 16)
     }
 

@@ -89,6 +89,7 @@ struct EditorDialog: View {
         case .resume(let version):
             Text("用 V\(version.number) 的内容开始新的工作稿。若目前工作稿有改动，会先自动保存为单独版本，原版本和正式基线不会改变。")
                 .fixedSize(horizontal: false, vertical: true)
+        case .collaboration: EmptyView()
         case .baseline(let version):
             Text("将 V\(version.number) 标记为当前正式需求。\(model.baseline == nil ? "" : "原基线仍保留在版本历史中。")这不会改写工作稿。")
                 .fixedSize(horizontal: false, vertical: true)
@@ -111,6 +112,7 @@ struct EditorDialog: View {
         case .note, .text: !name.trimmed.isEmpty && !content.trimmed.isEmpty
         case .decision: !name.trimmed.isEmpty && (status == .pending || !content.trimmed.isEmpty)
         case .resume, .baseline: true
+        case .collaboration: false
         }
     }
 
@@ -124,6 +126,7 @@ struct EditorDialog: View {
         case .note: "讨论摘录"
         case .resume(let version): "从 V\(version.number) 继续？"
         case .baseline: "确认正式基线"
+        case .collaboration: ""
         }
     }
 
@@ -174,6 +177,7 @@ struct EditorDialog: View {
                 }
             case .resume(let version): try model.resume(version)
             case .baseline(let version): try model.baseline(version)
+            case .collaboration: break
             }
             model.dialog = nil
         }

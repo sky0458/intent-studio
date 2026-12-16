@@ -116,6 +116,14 @@ struct Inspector: View {
                             IconButton("移除摘录", "xmark") { removal = .note(note.id) }
                         }
                     }
+                    if let origin = note.receiptOrigin {
+                        Button {
+                            model.attempt { try model.showHandoffs(runID: origin.runID, resultID: origin.receiptID) }
+                        } label: {
+                            Label("来源：V\(origin.revisionNumber) · \(origin.source)", systemImage: "link")
+                                .font(.caption).lineLimit(1)
+                        }.buttonStyle(.borderless).help("查看原始结果；摘录可能已由你编辑")
+                    }
                     Text(verbatim: note.body).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }.card(padding: 10)

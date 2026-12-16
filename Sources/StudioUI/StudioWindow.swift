@@ -22,6 +22,7 @@ public struct StudioWindow: View {
                     switch model.page {
                     case .draft: EditorView(item: item).id(item.id)
                     case .history: HistoryView().id(item.id)
+                    case .collaboration: CollaborationView().id(item.id)
                     case .library: EmptyView()
                     }
                 } else { Welcome() }
@@ -47,7 +48,17 @@ public struct StudioWindow: View {
             model.run("正在导入文件") { try await model.importFiles(urls) }
             return true
         } isTargeted: { dropping = $0 }
-        .sheet(item: $model.dialog) { dialog in EditorDialog(dialog: dialog).environment(model) }
+        .sheet(item: $model.dialog) { dialog in
+            Group {
+                if case .collaboration(let form) = dialog {
+                    switch form {
+                    case .prepare(let revision): HandoffEditor(revision: revision)
+                    case .receipt(let id): ReceiptEditor(runID: id)
+                    case .adopt(let receipt): AdoptionEditor(receipt: receipt)
+                    }
+                } else { EditorDialog(dialog: dialog) }
+            }.environment(model)
+        }
         .alert("操作未完成", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("知道了") { model.error = nil }
         } message: { Text(model.error ?? "") }
@@ -82,7 +93,7 @@ private struct Sidebar: View {
             }.padding(.horizontal, 5).padding(.top, 7)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索需求、材料、版本", text: $session.query)
+                TextField("搜索工作空间", text: $session.query)
                     .textFieldStyle(.plain).focused(searching)
                 if !model.query.isEmpty {
                     Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -170,8 +181,7 @@ private struct Sidebar: View {
                     ForEach(model.results) { result in
                         Button { model.visit(result) } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                Label(result.title, systemImage: result.kind == .material ? "paperclip" :
-                                        result.kind == .revision ? "clock" : "doc")
+                                Label(result.title, systemImage: result.kind.symbol)
                                     .fontWeight(.medium).lineLimit(2)
                                 Text(result.excerpt).foregroundStyle(.secondary).font(.caption).lineLimit(3)
                             }
@@ -212,13 +222,14 @@ private struct WorkspaceBar: View {
                 Picker("工作区", selection: Binding(get: { model.page }, set: { model.show($0) })) {
                     Text("工作稿").tag(Page.draft)
                     Text("版本历史 \(model.history.count)").tag(Page.history)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 188)
+                    Text("协作记录").tag(Page.collaboration)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 260)
                 if model.page == .draft {
                     IconButton("导入文件至材料库", "paperclip") { model.chooseFiles() }.keyboardShortcut("i")
                     Button { model.dialog = .save } label: { Label("保存新版本", systemImage: "square.stack") }
                         .buttonStyle(.borderedProminent).keyboardShortcut("s")
                         .disabled(model.draft?.content.isEmpty != false)
-                } else {
+                } else if model.page == .history {
                     Button("导出此版") { if let revision = model.selectedRevision { model.export(revision) } }
                         .disabled(model.selectedRevision == nil)
                 }
@@ -263,6 +274,7 @@ private struct StatusBar: View {
                 Label(model.notice, systemImage: "checkmark.circle.fill").foregroundStyle(.green).lineLimit(1)
             } else if model.page == .library { Text("拖入文件即可保存本地副本") }
             else if model.page == .history { Text("历史快照只读") }
+            else if model.page == .collaboration { Text("全程本地 · 不发送、不执行") }
             else { Text("⌘ S  保存新版本") }
         }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).frame(height: 32)
             .background(Color.rail)

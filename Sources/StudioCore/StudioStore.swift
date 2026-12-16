@@ -125,13 +125,13 @@ public final class StudioStore {
         }
     }
 
-    private func check(_ incoming: WorkingDraft) throws {
+    func check(_ incoming: WorkingDraft) throws {
         let current = try draft(incoming.intentID)
         guard current.generation == incoming.generation, current.parentID == incoming.parentID else { throw StudioError.stale }
         _ = try resolve(incoming.content)
     }
 
-    private func write(_ draft: WorkingDraft, title: String) throws {
+    func write(_ draft: WorkingDraft, title: String) throws {
         let id = draft.intentID.uuidString
         try db.run("""
             INSERT INTO draft VALUES(?,?) ON CONFLICT(intent) DO UPDATE SET data=excluded.data
