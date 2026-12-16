@@ -9,6 +9,23 @@ public enum VaultCommand {
         case "--vault-example":
             guard args.count == 2 else { throw VaultError.invalid("--vault-example <不存在的目录>") }
             try await sample(URL(filePath: args[1], directoryHint: .isDirectory))
+        case "--vault-render-check":
+            guard args.count == 2 else { throw VaultError.invalid("--vault-render-check <资源库目录>") }
+            let vault = try VaultStore(root: URL(filePath: args[1], directoryHint: .isDirectory))
+            var reports: [RenderCheck] = []
+            for project in try vault.projects() {
+                for item in try vault.demands(in: project.name) {
+                    for document in VaultDocument.allCases {
+                        let original = try vault.read(document, of: item).value
+                        reports.append(try await render(original, as: document.rawValue, demand: item, in: vault))
+                    }
+                    for version in try vault.promptVersions(of: item) {
+                        let original = try vault.readPromptVersion(version, of: item).value
+                        reports.append(try await render(original, as: "V\(version.number)", demand: item, in: vault))
+                    }
+                }
+            }
+            print(String(decoding: try JSONEncoder().encode(reports), as: UTF8.self))
         case "--vault-inspect":
             guard args.count == 2 else { throw VaultError.invalid("--vault-inspect <资源库目录>") }
             let vault = try VaultStore(root: URL(filePath: args[1], directoryHint: .isDirectory))
@@ -33,6 +50,20 @@ public enum VaultCommand {
     private struct Summary: Encodable {
         let name: String
         let versions: [Int]
+    }
+
+    private struct RenderCheck: Encodable {
+        let document: String
+        let decodedImages: Int
+        let verifiedFiles: Int
+    }
+
+    private static func render(_ text: String, as label: String, demand: VaultDemand, in store: VaultStore) async throws -> RenderCheck {
+        guard let preview = await RenderedMarkdown.make(text, recent: [], store: store, demand: demand) else {
+            throw VaultError.invalid("预览校验已取消")
+        }
+        return RenderCheck(document: label, decodedImages: preview.local.values.count { $0.thumbnail != nil },
+                           verifiedFiles: preview.local.values.count { $0.thumbnail == nil })
     }
 
     private static func sample(_ root: URL) async throws {
@@ -64,7 +95,7 @@ public enum VaultCommand {
         let other = src.appending(path: "样本.bin")
         try Data("原版文档".utf8).write(to: file)
         try Data([0, 1, 2, 3]).write(to: other)
-        guard let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=") else { throw VaultError.missing }
+        guard let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAABYAAAASCAIAAADQR7l6AAAAGklEQVR4nGPYYhJJIWIYNWLUiFEjRo2gnxEAb8zwnM4b6C0AAAAASUVORK5CYII=") else { throw VaultError.missing }
         let inputs: [VaultImport] = [.file(file), .png(png), .file(other)]
         try await session.paste(inputs, at: session.attachmentInsertion(in: .requirement))
         let before = session.buffer(.requirement).text
@@ -75,7 +106,7 @@ public enum VaultCommand {
         let originals = try store.attachments(in: project.name)
         guard let image = originals.first(where: { $0.group == .images }),
               let document = originals.first(where: { $0.filename == "会议 记录(2026).txt" }) else { throw VaultError.missing }
-        try session.linkFromProject(image, to: .prompt, selection: session.selectionID)
+        try await session.paste([.png(png)], at: session.attachmentInsertion(in: .prompt), into: .prompt)
         try session.linkFromProject(document, to: .prompt, selection: session.selectionID)
         try session.saveVersion()
         session.edit("仅保存到工作稿\n" + image.markdown + "\n" + document.markdown, in: .prompt)

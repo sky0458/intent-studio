@@ -1,0 +1,104 @@
+import CoreGraphics
+import Darwin
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+public struct MarkdownAsset: Sendable {
+    public let attachment: VaultAttachment
+    public let thumbnail: CGImage?
+}
+
+/// The preview accepts exactly the relative links written by the app, plus equivalent plain UTF-8 names.
+public enum VaultMarkdownPath {
+    static func components(_ href: String) throws -> [String] {
+        let raw = href.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard raw.count >= 5, raw.count <= 16, raw[0] == "..", raw[1] == "..", !href.contains("?"), !href.contains("#") else {
+            throw VaultError.unsupported("只预览项目内附件链接")
+        }
+        return try raw.dropFirst(2).map { piece in
+            guard let decoded = piece.removingPercentEncoding, try VaultPaths.name(decoded) == decoded else {
+                throw VaultError.unsupported("不安全的附件相对路径")
+            }
+            return decoded
+        }
+    }
+}
+
+extension VaultStore {
+    public func markdownAsset(_ reference: MarkdownReference, demand: VaultDemand) throws -> MarkdownAsset {
+        // Reject external schemes or oversized/ambiguous path components before touching disk.
+        let path = try VaultMarkdownPath.components(reference.href)
+        let source = try openMarkdownAttachment(path, demand: demand)
+        defer { try? source.file.close() }
+        let thumbnail = reference.image && source.asset.group == .images
+            ? try ThumbnailCache.shared.decode(source.file)
+            : nil
+        return MarkdownAsset(attachment: source.asset, thumbnail: thumbnail)
+    }
+
+    public func revealMarkdownAsset(_ reference: MarkdownReference, demand: VaultDemand) throws -> URL {
+        let path = try VaultMarkdownPath.components(reference.href)
+        let source = try openMarkdownAttachment(path, demand: demand)
+        defer { try? source.file.close() }
+        return path.reduce(root.appending(path: demand.project, directoryHint: .isDirectory)) { $0.appending(path: $1) }
+    }
+
+    private func openMarkdownAttachment(_ path: [String], demand: VaultDemand) throws -> (asset: VaultAttachment, file: FileHandle) {
+        guard path.count >= 3, let group = VaultAttachmentGroup(rawValue: path[path.count - 2]),
+              let name = path.last else { throw VaultError.unsupported("附件分类不正确") }
+        let relative = Array(path.dropLast(2))
+        return try atRoot { root in
+            let project = try Self.projectFolder(demand.project, in: root)
+            guard try Self.approvedAttachmentRoots(in: project).contains(relative) else {
+                throw VaultError.unsupported("链接不在项目批准的附件目录")
+            }
+            let source = try project.directory(relative).directory(group.rawValue).reader(name)
+            let attachment = VaultAttachment(group: group, filename: name, relativePath: path.joined(separator: "/"))
+            return (attachment, source)
+        }
+    }
+}
+
+/// Cache is only a view optimization. Every hit still starts from a current, no-follow file descriptor.
+private final class ThumbnailCache: @unchecked Sendable {
+    private final class Pixels {
+        let value: CGImage
+        init(_ value: CGImage) { self.value = value }
+    }
+    static let shared = ThumbnailCache()
+    private let values = NSCache<NSString, Pixels>()
+
+    init() { values.totalCostLimit = 24 * 1024 * 1024; values.countLimit = 80 }
+
+    func decode(_ file: FileHandle) throws -> CGImage? {
+        var info = stat()
+        let limit = 64 * 1024 * 1024
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_size > 0, info.st_size <= limit else { return nil }
+        let key = "\(info.st_dev):\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_size)" as NSString
+        if let cached = values.object(forKey: key)?.value { return cached }
+        var bytes = Data()
+        while let next = try file.read(upToCount: 1_048_576), !next.isEmpty {
+            try Task.checkCancellation()
+            guard bytes.count + next.count <= limit else { return nil }
+            bytes.append(next)
+        }
+        // ImageIO only decodes raster formats here. Do not process SVG, PDFs, quick look, HTML or a URL.
+        let metadata = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, metadata),
+              let ident = CGImageSourceGetType(source) as String?,
+              ["public.png", "public.jpeg", "com.compuserve.gif", "public.tiff", "com.microsoft.bmp",
+               "public.heic", "public.heif", "public.avif", "org.webmproject.webp", "com.google.webp"].contains(ident),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, metadata) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 24_000, height <= 24_000, width * height <= 80_000_000 else {
+            return nil
+        }
+        try Task.checkCancellation()
+        let options = [kCGImageSourceThumbnailMaxPixelSize: 1024, kCGImageSourceCreateThumbnailFromImageAlways: true,
+                       kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        values.setObject(Pixels(thumbnail), forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height)
+        return thumbnail
+    }
+}

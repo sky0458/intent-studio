@@ -52,7 +52,12 @@ public final class VaultStore: Sendable {
     private struct ProjectFile: Codable {
         let format: Int
         let attachments: String
-        init(_ attachments: String) { self.format = 1; self.attachments = attachments }
+        let previousAttachmentDirectories: [String]?
+        init(_ attachments: String, previous: [String]? = nil) {
+            self.format = 1
+            self.attachments = attachments
+            self.previousAttachmentDirectories = previous
+        }
     }
 
     public init(root: URL) throws {
@@ -103,9 +108,12 @@ public final class VaultStore: Sendable {
         let relative = try VaultPaths.attachments(path)
         return try atRoot(writing: true) { root in
             let folder = try Self.projectFolder(project, in: root)
-            _ = try Self.project(folder)
+            let configuration = try Self.projectFile(folder)
             try Self.checkAttachments(relative, in: folder)
-            try folder.write(Self.encode(ProjectFile(path)), to: Self.configuration, replace: true)
+            let past = Set((configuration.previousAttachmentDirectories ?? []) + [configuration.attachments])
+                .filter { $0 != path }.sorted()
+            try folder.write(Self.encode(ProjectFile(path, previous: past.isEmpty ? nil : past)),
+                             to: Self.configuration, replace: true)
             return VaultProject(name: project, attachmentDirectory: path)
         }
     }
@@ -199,10 +207,20 @@ public final class VaultStore: Sendable {
     }
 
     static func project(_ folder: VaultDirectory) throws -> VaultProject {
-        let configuration = try JSONDecoder().decode(ProjectFile.self, from: folder.data(configuration))
-        guard configuration.format == 1 else { throw VaultError.unsupported("项目设置版本") }
-        _ = try VaultPaths.attachments(configuration.attachments)
-        return VaultProject(name: folder.label, attachmentDirectory: configuration.attachments)
+        let metadata = try projectFile(folder)
+        return VaultProject(name: folder.label, attachmentDirectory: metadata.attachments)
+    }
+
+    static func approvedAttachmentRoots(in folder: VaultDirectory) throws -> [[String]] {
+        let metadata = try projectFile(folder)
+        return try ([metadata.attachments] + (metadata.previousAttachmentDirectories ?? [])).map(VaultPaths.attachments)
+    }
+
+    private static func projectFile(_ folder: VaultDirectory) throws -> ProjectFile {
+        let metadata = try JSONDecoder().decode(ProjectFile.self, from: folder.data(configuration))
+        guard metadata.format == 1 else { throw VaultError.unsupported("项目设置版本") }
+        _ = try VaultPaths.attachments(metadata.attachments)
+        return metadata
     }
 
     static func demandFolder(_ demand: VaultDemand, in root: VaultDirectory) throws -> VaultDirectory {

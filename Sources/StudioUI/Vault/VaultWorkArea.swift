@@ -101,9 +101,9 @@ struct VaultWorkArea: View {
             Spacer()
             if let progress = model.progress {
                 ProgressView().controlSize(.small)
-                Text(progress + " · 可继续编辑 Prompt").lineLimit(1)
+                Text(progress + " · 另一编辑区仍可使用").lineLimit(1)
             } else {
-                Text(model.notice.isEmpty ? "正文和原始材料可直接粘贴图片／文件" : model.notice)
+                Text(model.notice.isEmpty ? "正文、Prompt 和原始材料可直接粘贴图片／文件" : model.notice)
                     .foregroundStyle(model.notice.isEmpty ? Color.secondary : Color.green).lineLimit(1)
             }
         }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 13)
@@ -129,6 +129,8 @@ private struct DividerHandle: View {
 private struct RequirementPane: View {
     @Environment(VaultSession.self) private var model
     @State private var compactMaterials = false
+    @State private var showPreview = false
+    @State private var focusRequest = 0
 
     var body: some View {
         GeometryReader { size in
@@ -147,19 +149,16 @@ private struct RequirementPane: View {
                         .popover(isPresented: $compactMaterials) {
                             materialTarget(selection: selection).frame(width: 285, height: 350)
                         }
+                    IconButton(showPreview ? "编辑正文 Markdown" : "预览正文 Markdown", showPreview ? "pencil" : "eye") {
+                        showPreview.toggle()
+                        if !showPreview { focusRequest += 1 }
+                    }
                     IconButton("导入文件到正文", "square.and.arrow.down") { model.chooseFiles() }
                         .keyboardShortcut("i").disabled(model.progress != nil)
                 }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
                 Divider()
                 HStack(spacing: 0) {
-                    EditorBufferView(part: .requirement, pasteFiles: { data, range in
-                        model.startPaste(data, at: range, selection: selection)
-                    })
-                    .dropDestination(for: URL.self) { urls, _ in
-                        guard model.progress == nil, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-                        model.startMaterialPaste(urls.map(VaultImport.file), selection: selection)
-                        return true
-                    }
+                    VaultMarkdownPane(part: .requirement, preview: showPreview, focusRequest: focusRequest)
                     if dockFits && model.dockOpen {
                         Divider()
                         materialTarget(selection: selection).frame(width: 193)
@@ -226,6 +225,9 @@ private struct OriginalMaterialsBoard: View {
                     }
                 }
             }
+            if let chosen = model.materialsInSelectedGroup.first(where: { $0.id == highlighted && $0.group == .images }) {
+                RawMaterialThumbnail(file: chosen).id(chosen.id)
+            }
             Button(action: paste) {
                 Label("粘贴图片／文件", systemImage: "clipboard")
                     .lineLimit(1)
@@ -239,6 +241,8 @@ private struct PromptPane: View {
     @Environment(VaultSession.self) private var model
     @State private var files: PickerTarget?
     @State private var versionsOpen = false
+    @State private var showPreview = false
+    @State private var focusRequest = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -257,6 +261,10 @@ private struct PromptPane: View {
                             files = nil
                         }
                     }
+                IconButton(showPreview ? "编辑 Prompt Markdown" : "预览 Prompt Markdown", showPreview ? "pencil" : "eye") {
+                    showPreview.toggle()
+                    if !showPreview { focusRequest += 1 }
+                }
                 IconButton("Prompt 历史 \(model.versionRows.count)", "clock.arrow.circlepath") {
                     model.stopPreview()
                     versionsOpen.toggle()
@@ -268,7 +276,7 @@ private struct PromptPane: View {
                     .help("只保存 Prompt 工作稿，不保存正文或原件")
             }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
             Divider()
-            EditorBufferView(part: .prompt)
+            VaultMarkdownPane(part: .prompt, preview: showPreview, focusRequest: focusRequest)
         }
     }
 
@@ -324,10 +332,7 @@ private struct PromptHistoryView: View {
                     Spacer()
                     Button("返回列表") { model.stopPreview() }
                 }
-                ScrollView {
-                    Text(verbatim: previous.text.value).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                HistoryMarkdownPane(reading: previous)
                 Button("用作 Prompt 工作稿…") { confirm = true }
                     .disabled(model.progress != nil)
             } else if model.versionRows.isEmpty {
@@ -352,21 +357,5 @@ private struct PromptHistoryView: View {
             } message: {
                 Text("只替换当前 Prompt 工作稿，正文、原件和已保存版本不会改变。")
             }
-    }
-}
-
-private struct EditorBufferView: View {
-    let part: VaultDocument
-    @Environment(VaultSession.self) private var model
-    var pasteFiles: (([VaultImport], NSRange) -> Void)?
-
-    var body: some View {
-        let current = model.buffer(part)
-        VaultTextEditor(
-            text: current.text, caret: current.caret, caretRequest: current.caretRequest,
-            editable: part == .prompt || model.progress == nil, accessibility: part.title,
-            edited: { model.edit($0, in: part) }, selected: { model.setCaret($0, in: part) },
-            focused: { model.focus(part) }, onPaste: pasteFiles
-        )
     }
 }

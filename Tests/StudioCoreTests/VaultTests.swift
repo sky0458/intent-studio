@@ -1,3 +1,6 @@
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Darwin
 import Foundation
 import Testing
@@ -257,4 +260,115 @@ private final class VaultFixture {
     #expect(throws: VaultError.self) { try f.store.link(asset, at: 0, to: .prompt, of: f.item, expecting: initial) }
     #expect(try f.store.read(.prompt, of: f.item) == initial)
     #expect(try f.store.promptVersions(of: f.item).isEmpty)
+}
+
+private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws -> Data {
+    let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(red: 0.7, green: 0.1, blue: 0.2, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let image = try #require(context.makeImage())
+    let data = NSMutableData()
+    let destination = try #require(CGImageDestinationCreateWithData(data as CFMutableData, type.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(destination, image, nil)
+    #expect(CGImageDestinationFinalize(destination))
+    return data as Data
+}
+
+@Test func markdownLayoutSupportsCommonStructureAndDoesNotTurnRawHTMLOrCodeIntoImages() {
+    let text = """
+        # 标题
+
+        **粗体** 和 *斜体*，还有 [链接](https://example.invalid/manual)
+
+        1. 列表
+        2. 其他
+
+        > 引用
+
+        <img src="https://example.invalid/tracker.png">
+
+        ---
+        """
+        + "\n```swift\n![代码样例不请求](https://example.invalid/bad.png)\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+    let result = VaultMarkdown(text)
+    #expect(result.blocks.contains { $0.kind == .heading(1) })
+    #expect(result.blocks.contains { $0.kind == .quote })
+    #expect(result.blocks.contains { $0.kind == .item(ordinal: 1, depth: 1) })
+    #expect(result.blocks.contains { $0.kind == .table(header: true) })
+    #expect(result.blocks.contains { $0.kind == .table(header: false) })
+    #expect(result.blocks.contains { $0.kind == .code("swift") })
+    #expect(result.blocks.contains { $0.kind == .divider })
+    #expect(result.references.count == 1 && result.references[0].label == "链接")
+    #expect(result.blocks.flatMap(\.spans).allSatisfy { $0.text.runs.allSatisfy { $0.link == nil && $0.imageURL == nil } })
+}
+
+@Test func actualPNGAndJPEGDecodeAfterResourceVaultMoveFromBothEditorsAndPromptHistory() throws {
+    let f = try VaultFixture()
+    let pngURL = f.parent.appending(path: "来自 正文 (图片) %20.png")
+    let jpegURL = f.parent.appending(path: "来自 提示词 (图片) %5C.jpg")
+    let documentURL = f.parent.appending(path: "会议 文件 (1).txt")
+    try sampleBitmap(.png, 32, 20).write(to: pngURL)
+    try sampleBitmap(.jpeg, 27, 19).write(to: jpegURL)
+    try Data("保持原件".utf8).write(to: documentURL)
+    let body = try f.paste([.file(pngURL), .file(documentURL)])
+    let initial = try f.store.read(.prompt, of: f.item)
+    let seed = try f.store.save("## 还在写\n", to: .prompt, of: f.item, expecting: initial)
+    let prompt = try f.store.paste([.file(jpegURL), .file(documentURL)], at: NSRange(location: seed.value.utf16.count, length: 0),
+                                  into: f.item, document: .prompt, expecting: seed)
+    #expect(try f.store.read(.requirement, of: f.item) == body.body)
+    let version = try f.store.savePromptVersion(of: f.item, expecting: prompt.body)
+    #expect(body.assets[1] == prompt.assets[1])
+    #expect(try f.store.attachments(in: f.project.id).count == 3)
+    let originalBodyURL = try f.store.demandURL(f.item, file: .requirement)
+    let originalBody = try Data(contentsOf: originalBodyURL)
+    let renamed = f.parent.appending(path: "搬家后 不同目录")
+    try FileManager.default.moveItem(at: f.root, to: renamed)
+    let new = try VaultStore(root: renamed)
+    let results: [(String, String, Int, Int)] = [
+        (try new.read(.requirement, of: f.item).value, "来自 正文 (图片) %20.png", 32, 20),
+        (try new.read(.prompt, of: f.item).value, "来自 提示词 (图片) %5C.jpg", 27, 19),
+        (try new.readPromptVersion(version, of: f.item).value, "来自 提示词 (图片) %5C.jpg", 27, 19)
+    ]
+    for (markdown, name, width, height) in results {
+        let references = VaultMarkdown(markdown).references
+        let image = try #require(references.first { $0.image })
+        let media = try new.markdownAsset(image, demand: f.item)
+        #expect(media.attachment.filename == name)
+        let pixels = try #require(media.thumbnail)
+        #expect(pixels.width == width && pixels.height == height)
+        let link = try #require(references.first { !$0.image })
+        let ordinary = try new.markdownAsset(link, demand: f.item)
+        #expect(ordinary.thumbnail == nil && ordinary.attachment == body.assets[1])
+        #expect(image.href.contains("%20") && image.href.contains("%25"))
+        #expect(try new.revealMarkdownAsset(image, demand: f.item).path.hasPrefix(new.root.path + "/"))
+    }
+    #expect(try Data(contentsOf: new.demandURL(f.item, file: .requirement)) == originalBody)
+    _ = try new.setAttachmentDirectory("新资料", for: f.project.id)
+    let previous = try #require(VaultMarkdown(body.body.value).references.first { $0.image })
+    #expect(try new.markdownAsset(previous, demand: f.item).thumbnail?.width == 32)
+}
+
+@Test func corruptRasterBadScopeAndSymlinksNeverProducePreviewsOrRevealTargets() throws {
+    let f = try VaultFixture()
+    let bad = f.parent.appending(path: "坏图片.png")
+    try Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] + Array(repeating: 0, count: 40)).write(to: bad)
+    let result = try f.paste([.file(bad)])
+    let ref = try #require(VaultMarkdown(result.body.value).references.first)
+    #expect(try f.store.markdownAsset(ref, demand: f.item).thumbnail == nil)
+    let originals = try f.store.attachmentURL(result.assets[0], project: f.project.id).deletingLastPathComponent()
+    let external = f.parent.appending(path: "越界真实图.png")
+    try sampleBitmap(.png, 18, 12).write(to: external)
+    let linked = originals.appending(path: "alias.png")
+    try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: external)
+    for path in ["https://example.invalid/tracking.png", external.absoluteString,
+                 "../../素材%20栏/附件/images/alias.png", "../../素材%20栏/附件/images/%2e%2e/alias.png",
+                 "../../素材%20栏/附件/images/a%2Fb.png", "../../素材%20栏/附件/images/a%5Cb.png",
+                 "../../素材%20栏/附件/images/a%00.png", "../../附件/images/不会隐式读取.png",
+                 "../../../旁边项目/附件/images/不同项目.png", "../需求.md"] {
+        let denied = MarkdownReference(href: path, label: "绝不能加载", image: true)
+        #expect(throws: Error.self) { try f.store.markdownAsset(denied, demand: f.item) }
+        #expect(throws: Error.self) { try f.store.revealMarkdownAsset(denied, demand: f.item) }
+    }
+    #expect(try f.store.read(.requirement, of: f.item) == result.body)
 }

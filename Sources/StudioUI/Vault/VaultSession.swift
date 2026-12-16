@@ -29,6 +29,8 @@ struct EditorBuffer {
     var caret = NSRange(location: 0, length: 0)
     var caretRequest = 0
     var hasCaret = false
+    var renderRevision = 0
+    var recentAssets: [VaultAttachment] = []
 }
 
 @MainActor @Observable
@@ -48,6 +50,7 @@ public final class VaultSession {
     private(set) var materialProblem: String?
     private(set) var errorDocument: VaultDocument?
     public private(set) var progress: String?
+    private(set) var importing: VaultDocument?
     var error: String?
     var notice = ""
     var inline: InlineCreation?
@@ -204,9 +207,10 @@ public final class VaultSession {
     }
 
     func edit(_ value: String, in part: VaultDocument) {
-        guard demand != nil, part == .prompt || progress == nil,
+        guard demand != nil, importing != part,
               var current = documents[part], !current.text.utf8.elementsEqual(value.utf8) else { return }
         current.text = value
+        current.renderRevision += 1
         current.dirty = true
         documents[part] = current
         saveTasks[part]?.cancel()
@@ -277,6 +281,7 @@ public final class VaultSession {
         saveTasks.removeValue(forKey: part)?.cancel()
         var current = buffer(part)
         current.baseline = data
+        if !current.text.utf8.elementsEqual(data.value.utf8) { current.renderRevision += 1 }
         current.text = data.value
         current.dirty = false
         let location = max(0, min(selection.location, data.value.utf16.count))
@@ -358,23 +363,33 @@ public final class VaultSession {
         notify("新附件将保存到「\(relative)」，旧链接未更改")
     }
 
-    func paste(_ items: [VaultImport], at range: NSRange) async throws {
+    func paste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement) async throws {
         guard let store, let demand else { return }
-        try flush(.requirement)
-        guard let shown = buffer(.requirement).baseline else { throw VaultError.missingLibrary }
+        try flush(part)
+        guard let shown = buffer(part).baseline else { throw VaultError.missingLibrary }
+        let captured = selectionID
         do {
             let value = try await Task.detached {
-                try store.paste(items, at: range, into: demand, expecting: shown)
+                try store.paste(items, at: range, into: demand, document: part, expecting: shown)
             }.value
-            guard self.store === store, self.demand == demand else { return }
-            apply(value.body, to: .requirement, selection: NSRange(location: value.caret, length: 0))
-            if value.insertedLinks > 0 { documents[.requirement]?.hasCaret = true }
+            guard self.store === store, selectionID == captured else { return }
+            apply(value.body, to: part, selection: NSRange(location: value.caret, length: 0))
+            if value.insertedLinks > 0 { documents[part]?.hasCaret = true }
+            markRecent(value.assets, in: part)
             loadAttachments()
-            notify(value.insertedLinks == 0 ? "已复用附件；正文已有相同链接" : "已保存附件并插入 \(value.insertedLinks) 个链接")
+            notify(value.insertedLinks == 0 ? "已复用附件；\(part.title)已有相同链接" : "已在\(part.title)插入 \(value.insertedLinks) 个附件链接")
         } catch {
-            errorDocument = .requirement
+            errorDocument = part
             throw error
         }
+    }
+
+    private func markRecent(_ files: [VaultAttachment], in part: VaultDocument) {
+        guard !files.isEmpty, var current = documents[part] else { return }
+        current.recentAssets = Array((files.filter { $0.group == .images } + files.filter { $0.group != .images }).prefix(12))
+        // Even reusing an existing link brings its thumbnail to the front again.
+        current.renderRevision += 1
+        documents[part] = current
     }
 
     func chooseLibrary() {
@@ -399,22 +414,26 @@ public final class VaultSession {
 
     func startMaterialPaste(_ items: [VaultImport], selection: UUID) {
         guard selectionID == selection else { return }
-        startPaste(items, at: attachmentInsertion(in: .requirement), selection: selection)
+        startPaste(items, at: attachmentInsertion(in: .requirement), into: .requirement, selection: selection)
     }
 
-    func startPaste(_ items: [VaultImport], at range: NSRange, selection: UUID) {
+    func startPaste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, selection: UUID) {
         guard selectionID == selection, demand != nil, progress == nil else { return }
-        let point = min(buffer(.requirement).text.utf16.count, range.location + range.length)
-        let insertion = NSRange(location: point, length: 0)
-        progress = "正在落盘附件"
+        let length = buffer(part).text.utf16.count
+        let start = max(0, min(range.location, length))
+        let end = start + max(0, min(range.length, length - start))
+        let insertion = NSRange(location: end, length: 0)
+        importing = part
+        progress = "正在为\(part.title)落盘附件"
         Task {
-            do { try await paste(items, at: insertion) }
+            do { try await paste(items, at: insertion, into: part) }
             catch { self.error = error.localizedDescription }
+            importing = nil
             progress = nil
             loadAttachments()
-            do { try flush(.prompt) }
+            do { try flush() }
             catch where self.error == nil { self.error = error.localizedDescription }
-            catch { /* Keep the attachment failure visible; the Prompt buffer is still dirty. */ }
+            catch { /* Keep the attachment failure visible; unsaved buffers remain dirty. */ }
         }
     }
 
@@ -430,11 +449,17 @@ public final class VaultSession {
                                           to: part, of: demand, expecting: previous)
             apply(inserted.body, to: part, selection: NSRange(location: inserted.caret, length: 0))
             if inserted.insertedLinks > 0 { documents[part]?.hasCaret = true }
+            markRecent(inserted.assets, in: part)
             notify(inserted.insertedLinks > 0 ? "已将原件链接插入\(part.title)" : "\(part.title)已有此链接")
         } catch {
             errorDocument = part
             throw error
         }
+    }
+
+    func revealMarkdown(_ reference: MarkdownReference, selection: UUID) {
+        guard selection == selectionID, let demand, let store, progress == nil else { return }
+        perform { reveal(try store.revealMarkdownAsset(reference, demand: demand)) }
     }
 
     private func ensureIdle() throws {

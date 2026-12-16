@@ -22,7 +22,7 @@ jobs:
           xcodebuild -version
           swift --version
           uname -m
-      - name: Verify file vault, clipboard, inline creation and history
+      - name: Verify file vault, native clipboard, Markdown image views and history
         run: swift test -j 2
       - name: Release build and ad-hoc code signature
         run: ./Scripts/package.sh
@@ -32,7 +32,7 @@ jobs:
           shasum -a 256 -c IntentStudio-*.sha256
           ditto -x -k IntentStudio-*.zip "$RUNNER_TEMP/unpacked"
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/Intent Studio.app"
-      - name: Reopen and move a vault made by the packaged application
+      - name: Reopen, move and render a vault made by the packaged application
         run: ./Scripts/smoke.sh "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
       - uses: actions/upload-artifact@v7
         with:

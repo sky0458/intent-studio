@@ -1,4 +1,6 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import StudioCore
 import SwiftUI
 
@@ -13,13 +15,27 @@ enum VaultPasteboard {
         // Some apps put a raster representation alongside rich/plain text. Keep ordinary paste ordinary.
         guard pasteboard.string(forType: .string) == nil else { return nil }
         if let png = pasteboard.data(forType: .png) { return [.png(png)] }
-        if let tiff = pasteboard.data(forType: .tiff), tiff.count <= 64 * 1_024 * 1_024,
-           let original = NSBitmapImageRep(data: tiff), original.pixelsWide <= 8_192, original.pixelsHigh <= 8_192,
-           let png = original.representation(using: .png, properties: [:]) {
-            return [.png(png)]
-        }
+        if let jpeg = pasteboard.data(forType: .init("public.jpeg")) { return [.jpeg(jpeg)] }
+        if let tiff = pasteboard.data(forType: .tiff), let png = safePNG(from: tiff) { return [.png(png)] }
         return nil
     }
+
+    private static func safePNG(from tiff: Data) -> Data? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard tiff.count <= 64 * 1_024 * 1_024,
+              let source = CGImageSourceCreateWithData(tiff as CFData, options),
+              CGImageSourceGetType(source) as String? == UTType.tiff.identifier,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 8_192, height <= 8_192, width * height <= 40_000_000,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, options) else { return nil }
+        let png = NSMutableData()
+        guard let output = CGImageDestinationCreateWithData(png as CFMutableData, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(output, image, nil)
+        guard CGImageDestinationFinalize(output), png.length <= 64 * 1_024 * 1_024 else { return nil }
+        return png as Data
+    }
+
 }
 
 @MainActor
@@ -33,10 +49,15 @@ final class VaultNativeTextView: NSTextView {
         return accepted
     }
 
+    @discardableResult
+    func pasteAttachments(from board: NSPasteboard) -> Bool {
+        guard isEditable, let pasteFiles, let values = VaultPasteboard.attachments(from: board) else { return false }
+        pasteFiles(values, selectedRange())
+        return true
+    }
+
     override func paste(_ sender: Any?) {
-        if isEditable, let pasteFiles, let values = VaultPasteboard.attachments(from: .general) {
-            pasteFiles(values, selectedRange())
-        } else { super.paste(sender) }
+        if !pasteAttachments(from: .general) { super.paste(sender) }
     }
 }
 
@@ -50,6 +71,7 @@ struct VaultTextEditor: NSViewRepresentable {
     let selected: (NSRange) -> Void
     var focused: (() -> Void)?
     var onPaste: (([VaultImport], NSRange) -> Void)?
+    var focusRequest = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -83,6 +105,15 @@ struct VaultTextEditor: NSViewRepresentable {
         guard let textView = view.documentView as? VaultNativeTextView else { return }
         let relay = context.coordinator
         relay.parent = self
+        if relay.lastFocusRequest != focusRequest {
+            relay.lastFocusRequest = focusRequest
+            if focusRequest > 0, editable {
+                DispatchQueue.main.async { [weak textView, weak relay] in
+                    guard let textView, let relay, relay.lastFocusRequest == focusRequest, textView.isEditable else { return }
+                    textView.window?.makeFirstResponder(textView)
+                }
+            }
+        }
         textView.isEditable = editable
         textView.pasteFiles = onPaste
         textView.onFocus = { [weak textView] in
@@ -116,6 +147,7 @@ struct VaultTextEditor: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: VaultTextEditor
         var lastCaret: Int?
+        var lastFocusRequest = 0
         var updating = false
 
         init(_ parent: VaultTextEditor) { self.parent = parent }

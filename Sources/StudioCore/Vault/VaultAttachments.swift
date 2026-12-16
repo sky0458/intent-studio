@@ -7,19 +7,24 @@ public struct VaultAttachment: Identifiable, Equatable, Sendable {
     public let relativePath: String
     public var id: String { relativePath }
 
-    /// A portable relative Markdown URL shared by the two working files inside Project/需求/<Title>/.
-    public var markdown: String {
+    /// Both working files share this project-relative destination.
+    public var markdownHref: String {
         let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/")
         let encoded = relativePath.addingPercentEncoding(withAllowedCharacters: safe) ?? relativePath
+        return "../../" + encoded
+    }
+
+    public var markdown: String {
         let label = filename.replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
         let image = group == .images ? "!" : ""
-        return "\(image)[\(label)](../../\(encoded))"
+        return "\(image)[\(label)](\(markdownHref))"
     }
 }
 
 public enum VaultImport: Sendable {
     case file(URL)
     case png(Data)
+    case jpeg(Data)
 }
 
 public struct VaultPaste: Sendable {
@@ -81,15 +86,15 @@ extension VaultStore {
     }
 
     public func paste(_ items: [VaultImport], at selection: NSRange, into demand: VaultDemand,
-                      expecting previous: VaultText) throws -> VaultPaste {
+                      document: VaultDocument = .requirement, expecting previous: VaultText) throws -> VaultPaste {
         guard !items.isEmpty else { throw VaultError.unsupported("没有可粘贴的图片或文件") }
         return try atRoot(writing: true) { root in
             let project = try Self.projectFolder(demand.project, in: root)
             let config = try Self.project(project)
             let path = try VaultPaths.attachments(config.attachmentDirectory)
             let room = try Self.demandFolder(demand, in: root)
-            let actual = try Self.read(.requirement, folder: room)
-            guard actual.token == previous.token else { throw VaultError.conflict(VaultDocument.requirement.filename) }
+            let actual = try Self.read(document, folder: room)
+            guard actual.token == previous.token else { throw VaultError.conflict(document.filename) }
             // Validate the text selection before touching any local originals.
             guard Range(selection, in: actual.value) != nil else {
                 throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
@@ -124,7 +129,7 @@ extension VaultStore {
                     if inserted.insert(reference.id).inserted { result.append(reference) }
                 }
 
-                return try Self.insertLinks(result, at: selection, to: .requirement, folder: room, actual: actual)
+                return try Self.insertLinks(result, at: selection, to: document, folder: room, actual: actual)
             } catch {
                 for item in created.reversed() where (try? Self.hash(item.name, in: item.dir)) == item.hash {
                     item.dir.unlink(item.name)
@@ -165,11 +170,18 @@ extension VaultStore {
             try file.seek(toOffset: 0)
             return (VaultAttachmentGroup.classify(name: name, header: header), name, .file(file, before))
         case .png(let data):
-            guard data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), data.count > 24,
-                  data.count <= 64 * 1_024 * 1_024 else { throw VaultError.unsupported("剪贴板 PNG 超过限制或已损坏") }
-            let tag = VaultPaths.digest(data).prefix(10).map { String(format: "%02x", $0) }.joined()
-            return (.images, "image-\(tag).png", .bytes(data))
+            return try raster(data, type: "png", signature: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        case .jpeg(let data):
+            return try raster(data, type: "jpg", signature: [0xff, 0xd8, 0xff])
         }
+    }
+
+    private static func raster(_ data: Data, type: String, signature: [UInt8]) throws -> (VaultAttachmentGroup, String, Source) {
+        guard data.starts(with: signature), data.count > 24, data.count <= 64 * 1_024 * 1_024 else {
+            throw VaultError.unsupported("剪贴板图片超过限制或已损坏")
+        }
+        let tag = VaultPaths.digest(data).prefix(10).map { String(format: "%02x", $0) }.joined()
+        return (.images, "image-\(tag).\(type)", .bytes(data))
     }
 
     private static func publishAttachment(_ staging: String, in folder: VaultDirectory, filename: String, digest: Data) throws -> (name: String, created: Bool) {

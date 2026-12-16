@@ -259,7 +259,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     let body = try #require(editors.first { $0.accessibilityIdentifier() == "vault-editor-需求正文" })
     let prompt = try #require(editors.first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
     let target = try #require(descendants(host, of: MaterialPasteView.self).first)
-    #expect(prompt.pasteFiles == nil)
+    #expect(prompt.pasteFiles != nil)
 
     // No real caret yet: imported image appends instead of quietly appearing at offset zero.
     #expect(model.attachmentInsertion(in: .requirement).location == (begin + end).utf16.count)
@@ -380,4 +380,132 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     #expect(try store.read(.prompt, of: two).value.isEmpty)
     #expect(try store.attachments(in: project.name) == inventory)
     #expect(try store.promptVersions(of: two).isEmpty)
+}
+
+@MainActor
+@Test func nativeEditorsShowDecodedPicturesAfterDirectPasteAndReopeningWithoutChangingMarkdown() async throws {
+    let home = FileManager.default.temporaryDirectory.appending(path: "markdown-native-" + UUID().uuidString)
+    let library = home.appending(path: "原资源库")
+    defer { try? FileManager.default.removeItem(at: home) }
+    try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+    let store = try VaultStore(root: library)
+    let project = try store.createProject("本地课题", attachments: "资料 源/附件")
+    let demand = try store.createDemand("完整 Markdown", in: project.id)
+    let model = VaultSession(root: library, preferences: false)
+    try model.select(demand)
+    model.edit("# 正文开头\n\n保留正文末尾", in: .requirement)
+    model.edit("## Prompt 开头\n\n**保留 Prompt 末尾**", in: .prompt)
+
+    func pixels(_ type: NSBitmapImageRep.FileType, width: Int, height: Int) throws -> Data {
+        let bmp = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                                bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+                                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for y in 0..<height { for x in 0..<width { bmp.setColor(NSColor(deviceRed: 0.2, green: 0.4, blue: 0.8, alpha: 1), atX: x, y: y) } }
+        return try #require(bmp.representation(using: type, properties: [:]))
+    }
+    let png = try pixels(.png, width: 33, height: 21)
+    let jpeg = home.appending(path: "原图 (示例) JPEG.jpg")
+    try pixels(.jpeg, width: 27, height: 17).write(to: jpeg)
+    let paper = home.appending(path: "说明 文件 (已确认).txt")
+    try Data("普通文件应是链接".utf8).write(to: paper)
+
+    let bounds = NSRect(x: 0, y: 0, width: 1070, height: 700)
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let host = NSHostingView(rootView: VaultWindow(session: model))
+    window.contentView = host
+    host.frame = bounds
+    host.layoutSubtreeIfNeeded()
+    let views = descendants(host, of: VaultNativeTextView.self)
+    let body = try #require(views.first { $0.accessibilityIdentifier() == "vault-editor-需求正文" })
+    let prompt = try #require(views.first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
+    let board = NSPasteboard(name: .init("IntentStudio.NativeMedia." + UUID().uuidString))
+    defer { board.clearContents() }
+
+    #expect(window.makeFirstResponder(body))
+    body.setSelectedRange(NSRange(location: "# 正文开头\n".utf16.count, length: 0))
+    board.declareTypes([.png], owner: nil)
+    board.setData(png, forType: .png)
+    #expect(body.pasteAttachments(from: board))
+    for _ in 0..<120 where model.progress != nil { try await Task.sleep(for: .milliseconds(15)) }
+    #expect(model.progress == nil)
+
+    #expect(window.makeFirstResponder(prompt))
+    prompt.setSelectedRange(NSRange(location: "## Prompt 开头\n".utf16.count, length: 0))
+    board.clearContents()
+    board.writeObjects([jpeg as NSURL, paper as NSURL])
+    #expect(prompt.pasteAttachments(from: board))
+    for _ in 0..<120 where model.progress != nil { try await Task.sleep(for: .milliseconds(15)) }
+    #expect(model.progress == nil && model.error == nil)
+    let bodyBytes = try Data(contentsOf: store.demandURL(demand, file: .requirement))
+    let promptBytes = try Data(contentsOf: store.demandURL(demand, file: .prompt))
+    let bodyText = String(decoding: bodyBytes, as: UTF8.self)
+    let promptText = String(decoding: promptBytes, as: UTF8.self)
+    #expect(bodyText.hasPrefix("# 正文开头\n![") && bodyText.contains("保留正文末尾"))
+    #expect(!bodyText.contains(".jpg"))
+    #expect(promptText.hasPrefix("## Prompt 开头\n![原图 (示例) JPEG.jpg]"))
+    #expect(promptText.contains("[说明 文件 (已确认).txt](") && promptText.contains("**保留 Prompt 末尾**"))
+
+    func displayed(_ root: NSView, width: Int, height: Int) -> Bool {
+        descendants(root, of: VaultPixelThumbnail.PixelView.self).contains {
+            $0.decoded?.width == width && $0.decoded?.height == height && $0.image != nil
+        }
+    }
+    for _ in 0..<100 {
+        host.layoutSubtreeIfNeeded()
+        if displayed(host, width: 33, height: 21) && displayed(host, width: 27, height: 17) { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(displayed(host, width: 33, height: 21))
+    #expect(displayed(host, width: 27, height: 17))
+    #expect(window.firstResponder === prompt)
+    #expect(try Data(contentsOf: store.demandURL(demand, file: .requirement)) == bodyBytes)
+    #expect(try Data(contentsOf: store.demandURL(demand, file: .prompt)) == promptBytes)
+
+    try model.saveVersion()
+    let version = try #require(model.versionRows.first)
+    let moved = home.appending(path: "搬家 之后")
+    try FileManager.default.moveItem(at: library, to: moved)
+    try model.open(moved)
+    try model.select(demand)
+    host.rootView = VaultWindow(session: model)
+    for _ in 0..<100 {
+        host.layoutSubtreeIfNeeded()
+        if displayed(host, width: 33, height: 21) && displayed(host, width: 27, height: 17) { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(displayed(host, width: 33, height: 21) && displayed(host, width: 27, height: 17))
+
+    try model.showVersion(version)
+    let reading = try #require(model.preview)
+    let historical = NSHostingView(rootView: HistoryMarkdownPane(reading: reading).environment(model).frame(width: 360, height: 310))
+    historical.frame = bounds
+    window.contentView = historical
+    for _ in 0..<100 {
+        historical.layoutSubtreeIfNeeded()
+        if displayed(historical, width: 27, height: 17) { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(displayed(historical, width: 27, height: 17))
+    #expect(Data(reading.text.value.utf8) == promptBytes)
+}
+
+@Test func recentItemsAreOnlyPrioritizedWhenParsedAsMarkdownLinks() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "render-scope-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let store = try VaultStore(root: root)
+    let project = try store.createProject("本地课题")
+    let demand = try store.createDemand("需求", in: project.name)
+    let sample = root.appending(path: "文件 名称(示例).txt")
+    try Data("资源库内的示例文件".utf8).write(to: sample)
+    let before = try store.read(.requirement, of: demand)
+    let imported = try store.paste([.file(sample)], at: NSRange(location: before.value.utf16.count, length: 0), into: demand, expecting: before)
+    let file = try #require(imported.assets.first)
+    let source = "~~~markdown\n\(file.markdown)\n~~~\n\n[远程链接](https://example.invalid/document.txt)"
+    let result = await RenderedMarkdown.make(source, recent: [file], store: store, demand: demand)
+    let render = try #require(result)
+    #expect(render.shelf.isEmpty && render.local.isEmpty)
 }

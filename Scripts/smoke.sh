@@ -7,8 +7,10 @@ mkdir -p .build
 base="$(mktemp -d "$PWD/.build/smoke-vault.XXXXXXXX")"
 "$app" --vault-example "$base/原资源库"
 "$app" --vault-inspect "$base/原资源库" >"$base/before.json"
+"$app" --vault-render-check "$base/原资源库" >"$base/render-before.json"
 mv "$base/原资源库" "$base/可搬走的真实资源库"
 "$app" --vault-inspect "$base/可搬走的真实资源库" >"$base/after.json"
+"$app" --vault-render-check "$base/可搬走的真实资源库" >"$base/render-after.json"
 python3 - "$base" <<'PY'
 from pathlib import Path
 from hashlib import sha256
@@ -49,5 +51,11 @@ saved=(version/"Prompt.md").read_bytes()
 check(saved.decode()==draft.replace("仅保存到工作稿", "正式保存的 Prompt", 1)+"\n", "version lost the original link text or was overwritten")
 check(json.loads((version/"version.json").read_bytes())["sha256"]==sha256(saved).hexdigest(), "version text digest mismatch")
 check(not list(root.rglob("*.sqlite*")), "new file vault depends on a legacy database")
-print("PASS: packaged app · 3 launches · inline cancellation · portable Markdown and files · reuse and collision safety · Prompt shares original links · Prompt-only history")
+expected_preview = {"requirement": (1, 3), "prompt": (1, 1), "V1": (1, 1)}
+for name in ("render-before.json", "render-after.json"):
+    preview = json.loads((base/name).read_bytes())
+    observed = {item["document"]: (item["decodedImages"], item["verifiedFiles"]) for item in preview}
+    check(len(preview) == len(expected_preview) and observed == expected_preview,
+          f"actual image decode or valid file link failed in body/Prompt/history at {name}: {observed}")
+print("PASS: packaged app · 5 launches · portable Markdown and files · actual preview decoding in both editors and Prompt history before and after moving · Prompt-only history")
 PY
