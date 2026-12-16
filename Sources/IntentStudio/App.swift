@@ -4,7 +4,7 @@ import StudioUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var session: StudioSession?
+    var session: VaultSession?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -32,9 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 enum Launcher {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         do {
-            if try StudioCommand.run(arguments: Array(CommandLine.arguments.dropFirst())) { return }
+            let args = Array(CommandLine.arguments.dropFirst())
+            if try await VaultCommand.run(args) { return }
             IntentStudioApp.main()
         } catch {
             FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
@@ -45,28 +46,20 @@ enum Launcher {
 
 struct IntentStudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    private let workspace: Result<StudioSession, Error>
+    private let workspace: VaultSession
 
     init() {
         let args = CommandLine.arguments
-        // An optional separate workspace is useful for demos, QA, and isolated client projects.
         let root: URL?
-        if let index = args.firstIndex(of: "--workspace"), args.indices.contains(index + 1) {
+        if let index = args.firstIndex(of: "--vault"), args.indices.contains(index + 1) {
             root = URL(filePath: args[index + 1], directoryHint: .isDirectory)
         } else { root = nil }
-        workspace = Result { try StudioSession(root: root) }
+        workspace = VaultSession(root: root, preferences: root == nil)
     }
 
     var body: some Scene {
         Window("Intent Studio", id: "studio") {
-            switch workspace {
-            case .success(let session):
-                StudioWindow(session: session).onAppear { delegate.session = session }
-            case .failure(let error):
-                ContentUnavailableView("无法打开工作空间", systemImage: "externaldrive.badge.exclamationmark",
-                                       description: Text(error.localizedDescription))
-                    .frame(width: 500, height: 300)
-            }
-        }.defaultSize(width: 1240, height: 800).windowResizability(.contentMinSize)
+            VaultWindow(session: workspace).onAppear { delegate.session = workspace }
+        }.defaultSize(width: 1100, height: 735).windowResizability(.contentMinSize)
     }
 }

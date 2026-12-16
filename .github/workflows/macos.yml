@@ -17,13 +17,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0
       - name: Identify toolchain
         run: |
           xcodebuild -version
           swift --version
           uname -m
-      - name: Verify workspace, persistence and application flows
+      - name: Verify file vault, clipboard, inline creation and history
         run: swift test -j 2
       - name: Release build and ad-hoc code signature
         run: ./Scripts/package.sh
@@ -33,18 +32,8 @@ jobs:
           shasum -a 256 -c IntentStudio-*.sha256
           ditto -x -k IntentStudio-*.zip "$RUNNER_TEMP/unpacked"
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/Intent Studio.app"
-      - name: Run the packaged executable across separate processes
-        run: |
-          app="$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
-          ./Scripts/smoke.sh "$app"
-          ./Scripts/smoke-handoff.sh "$app"
-      - name: Verify a real workspace produced by v0.1.0 migrates losslessly
-        run: |
-          legacy="$RUNNER_TEMP/legacy"
-          mkdir "$legacy"
-          git archive 1a4cfcf9d98892466312a4e5d061032028b8c37f0537cce32aaae96886e52858 | tar -xf - -C "$legacy"
-          (cd "$legacy" && ./Scripts/package.sh)
-          ./Scripts/smoke-upgrade.sh "$legacy/dist/IntentStudio-0.1.0-$(uname -m).zip" "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
+      - name: Reopen and move a vault made by the packaged application
+        run: ./Scripts/smoke.sh "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
       - uses: actions/upload-artifact@v7
         with:
           name: IntentStudio-macOS

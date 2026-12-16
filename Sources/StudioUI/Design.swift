@@ -1,17 +1,6 @@
 import SwiftUI
 import StudioCore
 
-extension MaterialVersion.Kind {
-    var symbol: String {
-        switch self {
-        case .text: "doc.text"
-        case .image: "photo"
-        case .pdf: "doc.richtext"
-        case .file: "paperclip"
-        }
-    }
-}
-
 extension Date {
     var stamp: String {
         formatted(.dateTime.year().month().day().hour().minute())
@@ -84,28 +73,6 @@ struct Heading: View {
         HStack(spacing: 7) {
             Text(label).font(.headline)
             Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-        }
-    }
-}
-
-extension Decision.Status {
-    var color: Color {
-        switch self {
-        case .accepted: .green
-        case .pending: .orange
-        case .declined: .secondary
-        }
-    }
-}
-
-extension Match.Kind {
-    var symbol: String {
-        switch self {
-        case .material: "paperclip"
-        case .draft: "doc"
-        case .revision: "clock"
-        case .handoff: "arrow.up.document"
-        case .receipt: "arrow.down.document"
         }
     }
 }

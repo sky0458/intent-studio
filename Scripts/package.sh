@@ -5,6 +5,13 @@ swift build -j 2 -c release --product IntentStudio
 bin="$(swift build -c release --show-bin-path)/IntentStudio"
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Scripts/Info.plist)"
 stage="$(mktemp -d "$PWD/.build/assembly.XXXXXXXX")"
+cleanup() {
+  if [[ -e "$stage/previous.app" && ! -e "dist/Intent Studio.app" ]]; then
+    mv "$stage/previous.app" "dist/Intent Studio.app"
+  fi
+  rm -rf -- "$stage"
+}
+trap cleanup EXIT
 app="$stage/Intent Studio.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/Studio.iconset" dist
 install -m 755 "$bin" "$app/Contents/MacOS/IntentStudio"
