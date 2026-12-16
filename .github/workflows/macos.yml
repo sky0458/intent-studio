@@ -1,0 +1,45 @@
+name: Intent Studio · macOS
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Swift tests and signed application bundle
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Identify toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          uname -m
+      - name: Verify workspace, persistence and application flows
+        run: swift test -j 2
+      - name: Release build and ad-hoc code signature
+        run: ./Scripts/package.sh
+      - name: Verify archive after extraction
+        run: |
+          cd dist
+          shasum -a 256 -c IntentStudio-*.sha256
+          ditto -x -k IntentStudio-*.zip "$RUNNER_TEMP/unpacked"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/Intent Studio.app"
+      - name: Run the packaged executable across separate processes
+        run: ./Scripts/smoke.sh "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: IntentStudio-macOS
+          path: |
+            dist/IntentStudio-*.zip
+            dist/IntentStudio-*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
