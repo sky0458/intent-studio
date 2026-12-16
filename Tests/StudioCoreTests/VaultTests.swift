@@ -243,3 +243,18 @@ private final class VaultFixture {
     #expect(try Data(contentsOf: existing) == Data([0, 1, 2, 3]))
     #expect(!FileManager.default.fileExists(atPath: project.appending(path: "素材 栏/附件/others").path))
 }
+
+@Test func unverifiableSharedAssetNeverInsertsABrokenPromptLink() throws {
+    let f = try VaultFixture()
+    let source = f.parent.appending(path: "附件 证据.txt")
+    try Data("原始证明".utf8).write(to: source)
+    let result = try f.paste([.file(source)])
+    let asset = try #require(result.assets.first)
+    let whereSaved = try f.store.attachmentURL(asset, project: f.project.name)
+    let start = try f.store.read(.prompt, of: f.item)
+    let initial = try f.store.save("原有 Prompt 不变", to: .prompt, of: f.item, expecting: start)
+    try FileManager.default.removeItem(at: whereSaved)
+    #expect(throws: VaultError.self) { try f.store.link(asset, at: 0, to: .prompt, of: f.item, expecting: initial) }
+    #expect(try f.store.read(.prompt, of: f.item) == initial)
+    #expect(try f.store.promptVersions(of: f.item).isEmpty)
+}

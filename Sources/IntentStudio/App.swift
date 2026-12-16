@@ -11,13 +11,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let session else { return .terminateNow }
         do {
-            try session.flush()
             if session.progress != nil {
                 let alert = NSAlert()
                 alert.messageText = "正在处理文件，请结束后再退出。"
                 alert.runModal()
                 return .terminateCancel
             }
+            try session.flush()
             return .terminateNow
         } catch {
             let alert = NSAlert(error: error)
@@ -61,5 +61,10 @@ struct IntentStudioApp: App {
         Window("Intent Studio", id: "studio") {
             VaultWindow(session: workspace).onAppear { delegate.session = workspace }
         }.defaultSize(width: 1100, height: 735).windowResizability(.contentMinSize)
+            .commands {
+                CommandGroup(after: .saveItem) {
+                    Button("保存两个工作稿") { workspace.saveWorkingFiles() }.keyboardShortcut("s")
+                }
+            }
     }
 }

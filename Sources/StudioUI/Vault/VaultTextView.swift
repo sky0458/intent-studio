@@ -25,6 +25,13 @@ enum VaultPasteboard {
 @MainActor
 final class VaultNativeTextView: NSTextView {
     var pasteFiles: (([VaultImport], NSRange) -> Void)?
+    var onFocus: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocus?() }
+        return accepted
+    }
 
     override func paste(_ sender: Any?) {
         if isEditable, let pasteFiles, let values = VaultPasteboard.attachments(from: .general) {
@@ -41,12 +48,13 @@ struct VaultTextEditor: NSViewRepresentable {
     let accessibility: String
     let edited: (String) -> Void
     let selected: (NSRange) -> Void
+    var focused: (() -> Void)?
     var onPaste: (([VaultImport], NSRange) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = VaultEditorScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.autohidesScrollers = true
@@ -77,7 +85,12 @@ struct VaultTextEditor: NSViewRepresentable {
         relay.parent = self
         textView.isEditable = editable
         textView.pasteFiles = onPaste
+        textView.onFocus = { [weak textView] in
+            focused?()
+            if let textView { selected(textView.selectedRange()) }
+        }
         textView.setAccessibilityLabel(accessibility)
+        textView.setAccessibilityIdentifier("vault-editor-" + accessibility)
         relay.updating = true
         defer { relay.updating = false }
         if !textView.string.utf8.elementsEqual(text.utf8) {
@@ -89,7 +102,14 @@ struct VaultTextEditor: NSViewRepresentable {
         }
         if relay.lastCaret != caretRequest {
             relay.lastCaret = caretRequest
-            textView.setSelectedRange(NSRange(location: min(caret.location, text.utf16.count), length: 0))
+            let position = max(0, min(caret.location, text.utf16.count))
+            let range = NSRange(location: position, length: max(0, min(caret.length, text.utf16.count - position)))
+            textView.setSelectedRange(range)
+            if textView.window?.firstResponder === textView {
+                let scroll = view as? VaultEditorScrollView
+                scroll?.discardAnchor()
+                textView.scrollRangeToVisible(range)
+            }
         }
     }
 
@@ -107,9 +127,67 @@ struct VaultTextEditor: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard !updating, let view = notification.object as? NSTextView else { return }
+            guard !updating, let view = notification.object as? NSTextView,
+                  view.window?.firstResponder === view else { return }
             parent.selected(view.selectedRange())
         }
+    }
+}
+
+/// When the stable editor pane is resized, follow the first visible text rather than a stale pixel row.
+@MainActor
+final class VaultEditorScrollView: NSScrollView {
+    private struct Viewport {
+        let character: Int?
+        let delta: CGFloat
+        let originalY: CGFloat
+    }
+    private var pending: Viewport?
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if newSize != frame.size, pending == nil, contentView.bounds.minY > 0,
+           let editor = documentView as? NSTextView {
+            pending = anchor(for: editor)
+            DispatchQueue.main.async { [weak self] in self?.restoreAnchor() }
+        }
+        super.setFrameSize(newSize)
+    }
+
+    func discardAnchor() { pending = nil }
+
+    private func anchor(for editor: NSTextView) -> Viewport {
+        let y = contentView.bounds.minY
+        guard let layout = editor.layoutManager, let container = editor.textContainer,
+              let storage = editor.textStorage, storage.length > 0 else {
+            return Viewport(character: nil, delta: 0, originalY: y)
+        }
+        let origin = editor.textContainerOrigin
+        let hit = layout.glyphIndex(for: NSPoint(x: 0, y: max(0, y - origin.y)), in: container, fractionOfDistanceThroughGlyph: nil)
+        guard hit < layout.numberOfGlyphs else { return Viewport(character: nil, delta: 0, originalY: y) }
+        let row = layout.lineFragmentRect(forGlyphAt: hit, effectiveRange: nil)
+        return Viewport(character: layout.characterIndexForGlyph(at: hit), delta: y - row.minY - origin.y, originalY: y)
+    }
+
+    private func restoreAnchor() {
+        guard let anchor = pending else { return }
+        pending = nil
+        guard let editor = documentView as? NSTextView else { return }
+        var y = anchor.originalY
+        if let position = anchor.character, let manager = editor.layoutManager, let storage = editor.textStorage,
+           position < storage.length {
+            manager.ensureLayout(forCharacterRange: NSRange(location: position, length: 1))
+            let glyph = manager.glyphIndexForCharacter(at: position)
+            if glyph < manager.numberOfGlyphs {
+                let row = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                y = row.minY + editor.textContainerOrigin.y + anchor.delta
+            }
+        }
+        let clip = contentView
+        let point = NSPoint(x: clip.bounds.minX, y: max(0, y))
+        var proposed = clip.bounds
+        proposed.origin = point
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        reflectScrolledClipView(clip)
     }
 }
 

@@ -52,7 +52,11 @@ public enum VaultCommand {
         session.inline?.name = "中文需求"
         session.finishCreation()
         guard let demand = session.demand else { throw VaultError.missing }
-        session.edit("# 最新正文\n")
+        session.edit("# 最新正文\n", in: .requirement)
+        session.edit("正式保存的 Prompt", in: .prompt)
+        session.direction(.sideBySide)
+        session.resize(0.61, finished: true)
+        session.direction(.stacked)
         let src = root.appending(path: ".demo-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: src, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: src) }
@@ -62,17 +66,20 @@ public enum VaultCommand {
         try Data([0, 1, 2, 3]).write(to: other)
         guard let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=") else { throw VaultError.missing }
         let inputs: [VaultImport] = [.file(file), .png(png), .file(other)]
-        try await session.paste(inputs, at: NSRange(location: session.text.utf16.count, length: 0))
-        let before = session.text
-        try await session.paste(inputs, at: NSRange(location: session.text.utf16.count, length: 0))
-        guard before == session.text else { throw VaultError.damaged("重复粘贴没有复用") }
+        try await session.paste(inputs, at: session.attachmentInsertion(in: .requirement))
+        let before = session.buffer(.requirement).text
+        try await session.paste(inputs, at: session.attachmentInsertion(in: .requirement))
+        guard before == session.buffer(.requirement).text else { throw VaultError.damaged("重复粘贴没有复用") }
         try Data("新版文档".utf8).write(to: file, options: .atomic)
-        try await session.paste([.file(file)], at: NSRange(location: session.text.utf16.count, length: 0))
-        try session.switchPart(.prompt)
-        session.edit("正式保存的 Prompt")
+        try await session.paste([.file(file)], at: session.attachmentInsertion(in: .requirement))
+        let originals = try store.attachments(in: project.name)
+        guard let image = originals.first(where: { $0.group == .images }),
+              let document = originals.first(where: { $0.filename == "会议 记录(2026).txt" }) else { throw VaultError.missing }
+        try session.linkFromProject(image, to: .prompt, selection: session.selectionID)
+        try session.linkFromProject(document, to: .prompt, selection: session.selectionID)
         try session.saveVersion()
-        session.edit("仅保存到工作稿")
-        try session.switchPart(.requirement)
+        session.edit("仅保存到工作稿\n" + image.markdown + "\n" + document.markdown, in: .prompt)
+        try session.flush()
         guard try store.demands(in: project.name) == [demand], try store.promptVersions(of: demand).count == 1 else {
             throw VaultError.damaged("内联建档或 Prompt 版本")
         }

@@ -5,13 +5,13 @@ import SwiftUI
 public struct VaultWindow: View {
     @Bindable private var model: VaultSession
     @Environment(\.scenePhase) private var phase
-    @State private var discard = false
+    @State private var discard: VaultDocument?
 
     public init(session: VaultSession) { model = session }
 
     public var body: some View {
         HStack(spacing: 0) {
-            VaultOutline().frame(width: 248).background(Color.rail)
+            VaultOutline().frame(width: 248).background(Color.rail).disabled(model.progress != nil)
             Divider()
             VaultWorkArea()
         }
@@ -19,27 +19,24 @@ public struct VaultWindow: View {
         .background(Color.canvas)
         .tint(.brand)
         .frame(minWidth: 820, minHeight: 555)
-        .disabled(model.progress != nil)
-        .overlay {
-            if let progress = model.progress {
-                HStack(spacing: 12) { ProgressView().controlSize(.small); Text(progress) }
-                    .card(padding: 18).shadow(radius: 8)
-            }
-        }
         .sheet(isPresented: $model.attachmentSettings) {
             if let project = model.project { ProjectAttachmentSettings(project: project).environment(model) }
         }
         .alert("操作未完成", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("好的", role: .cancel) { model.error = nil }
-            if model.dirty {
-                Button("复制未保存文本") { model.copyBuffer(); model.error = nil }
-                Button("重新载入…") { model.error = nil; discard = true }
+            if let affected = model.failureBuffer {
+                Button("复制未保存的\(affected.title)") { model.copyBuffer(affected); model.error = nil }
+                Button("重新载入…") { model.error = nil; discard = affected }
             }
         } message: { Text(model.error ?? "") }
-        .confirmationDialog("放弃内存中的未保存编辑？", isPresented: $discard, titleVisibility: .visible) {
-            Button("从磁盘重新载入", role: .destructive) { model.perform { try model.installExternalReplacement() } }
-        } message: {
-            Text("磁盘文件不会改动。需要保留编辑时，请先复制未保存文本。")
+        .confirmationDialog("放弃内存中的未保存编辑？",
+                            isPresented: Binding(get: { discard != nil }, set: { if !$0 { discard = nil } }),
+                            titleVisibility: .visible, presenting: discard) { item in
+            Button("从磁盘重新载入\(item.title)", role: .destructive) {
+                model.perform { try model.installExternalReplacement(item) }
+            }
+        } message: { item in
+            Text("仅丢弃 \(item.title) 的未保存编辑，另一个编辑器不受影响。若需要保留，请先复制。")
         }
         .onChange(of: phase) { _, phase in
             if phase != .active { model.perform { try model.flush() } }

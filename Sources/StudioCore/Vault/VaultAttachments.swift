@@ -7,7 +7,7 @@ public struct VaultAttachment: Identifiable, Equatable, Sendable {
     public let relativePath: String
     public var id: String { relativePath }
 
-    /// A portable relative Markdown URL, resolved from Project/需求/<Title>/需求.md.
+    /// A portable relative Markdown URL shared by the two working files inside Project/需求/<Title>/.
     public var markdown: String {
         let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/")
         let encoded = relativePath.addingPercentEncoding(withAllowedCharacters: safe) ?? relativePath
@@ -50,15 +50,34 @@ extension VaultStore {
 
     public func attachmentURL(_ asset: VaultAttachment, project: String) throws -> URL {
         try atRoot { root in
-            let directory = try Self.projectFolder(project, in: root)
-            let config = try Self.project(directory)
-            let path = try VaultPaths.attachments(config.attachmentDirectory)
-            guard Self.attachment(asset.group, path: path, name: asset.filename) == asset else {
-                throw VaultError.unsupported("附件路径已改变")
-            }
-            _ = try directory.directory(path).directory(asset.group.rawValue).reader(asset.filename)
+            let path = try Self.verifyAttachment(asset, project: project, in: root)
             return rootURL(for: project, components: path + [asset.group.rawValue, asset.filename])
         }
+    }
+
+    /// Insert a verified existing link. It shares the asset, and never copies bytes or creates a snapshot.
+    public func link(_ asset: VaultAttachment, at location: Int, to part: VaultDocument,
+                     of demand: VaultDemand, expecting previous: VaultText) throws -> VaultPaste {
+        try atRoot(writing: true) { root in
+            _ = try Self.verifyAttachment(asset, project: demand.project, in: root)
+            let folder = try Self.demandFolder(demand, in: root)
+            let actual = try Self.read(part, folder: folder)
+            guard actual.token == previous.token else { throw VaultError.conflict(part.filename) }
+            return try Self.insertLinks([asset], at: NSRange(location: location, length: 0),
+                                        to: part, folder: folder, actual: actual)
+        }
+    }
+
+    private static func verifyAttachment(_ asset: VaultAttachment, project: String,
+                                         in root: VaultDirectory) throws -> [String] {
+        let directory = try projectFolder(project, in: root)
+        let path = try VaultPaths.attachments(Self.project(directory).attachmentDirectory)
+        guard VaultDirectory.isComponent(asset.filename),
+              Self.attachment(asset.group, path: path, name: asset.filename) == asset else {
+            throw VaultError.unsupported("附件路径已改变")
+        }
+        _ = try directory.directory(path).directory(asset.group.rawValue).reader(asset.filename)
+        return path
     }
 
     public func paste(_ items: [VaultImport], at selection: NSRange, into demand: VaultDemand,
@@ -71,8 +90,8 @@ extension VaultStore {
             let room = try Self.demandFolder(demand, in: root)
             let actual = try Self.read(.requirement, folder: room)
             guard actual.token == previous.token else { throw VaultError.conflict(VaultDocument.requirement.filename) }
-            let original = actual.value
-            guard let range = Range(selection, in: original) else {
+            // Validate the text selection before touching any local originals.
+            guard Range(selection, in: actual.value) != nil else {
                 throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
             }
             let attachmentRoot = try project.directory(path, create: true)
@@ -105,22 +124,7 @@ extension VaultStore {
                     if inserted.insert(reference.id).inserted { result.append(reference) }
                 }
 
-                let fresh = result.filter { !original.contains($0.markdown) }
-                let body: VaultText
-                let caret: Int
-                if fresh.isEmpty {
-                    body = actual
-                    caret = selection.location + selection.length
-                } else {
-                    let prefix = String(original[..<range.lowerBound])
-                    let suffix = String(original[range.upperBound...])
-                    let before = prefix.isEmpty || prefix.hasSuffix("\n") ? "" : "\n"
-                    let after = suffix.hasPrefix("\n") ? "" : "\n"
-                    let insertion = before + fresh.map(\.markdown).joined(separator: "\n") + after
-                    body = try Self.save(prefix + insertion + suffix, to: .requirement, folder: room, expecting: previous)
-                    caret = prefix.utf16.count + insertion.utf16.count
-                }
-                return VaultPaste(body: body, assets: result, insertedLinks: fresh.count, caret: caret)
+                return try Self.insertLinks(result, at: selection, to: .requirement, folder: room, actual: actual)
             } catch {
                 for item in created.reversed() where (try? Self.hash(item.name, in: item.dir)) == item.hash {
                     item.dir.unlink(item.name)
@@ -128,6 +132,25 @@ extension VaultStore {
                 throw error
             }
         }
+    }
+
+    private static func insertLinks(_ assets: [VaultAttachment], at selection: NSRange, to part: VaultDocument,
+                                    folder: VaultDirectory, actual: VaultText) throws -> VaultPaste {
+        let original = actual.value
+        guard let range = Range(selection, in: original) else {
+            throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
+        }
+        let fresh = assets.filter { !original.contains($0.markdown) }
+        guard !fresh.isEmpty else {
+            return VaultPaste(body: actual, assets: assets, insertedLinks: 0, caret: selection.location + selection.length)
+        }
+        let prefix = String(original[..<range.lowerBound])
+        let suffix = String(original[range.upperBound...])
+        let before = prefix.isEmpty || prefix.hasSuffix("\n") ? "" : "\n"
+        let after = suffix.hasPrefix("\n") ? "" : "\n"
+        let insertion = before + fresh.map(\.markdown).joined(separator: "\n") + after
+        let result = try save(prefix + insertion + suffix, to: part, folder: folder, expecting: actual)
+        return VaultPaste(body: result, assets: assets, insertedLinks: fresh.count, caret: prefix.utf16.count + insertion.utf16.count)
     }
 
     private enum Source { case file(FileHandle, CopyStamp), bytes(Data) }

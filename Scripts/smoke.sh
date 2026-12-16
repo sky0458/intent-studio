@@ -11,6 +11,7 @@ mv "$base/原资源库" "$base/可搬走的真实资源库"
 "$app" --vault-inspect "$base/可搬走的真实资源库" >"$base/after.json"
 python3 - "$base" <<'PY'
 from pathlib import Path
+from hashlib import sha256
 import json, re, sys
 from urllib.parse import unquote
 base=Path(sys.argv[1])
@@ -36,10 +37,17 @@ check(found["样本.bin"]==b"\0\1\2\3", "unknown file bytes changed")
 image=next(f for f in targets if f.parent.name=="images")
 check(image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), "screenshot bytes not saved")
 check({p.name for p in assets.iterdir()}=={"images","docs","others"}, "unused classifications were created")
-check((room/"Prompt.md").read_text()=="仅保存到工作稿", "session lost unsaved version draft")
+prompt=room/"Prompt.md"
+draft=prompt.read_text()
+check(draft.startswith("仅保存到工作稿\n"), "session lost unsaved version draft")
+prompt_links=re.findall(r'\]\((\.\./\.\./[^)\r\n]+)\)', draft)
+prompt_files={(prompt.parent / unquote(href)).resolve() for href in prompt_links}
+check(prompt_files=={image, next(f for f in targets if f.name=="会议 记录(2026).txt")}, "Prompt did not link the same project originals")
 version=room/"Prompt 版本/V000001"
 check({p.name for p in version.iterdir()}=={"Prompt.md","version.json"}, "non-Prompt content was versioned")
-check((version/"Prompt.md").read_text()=="正式保存的 Prompt", "saved Prompt was overwritten")
+saved=(version/"Prompt.md").read_bytes()
+check(saved.decode()==draft.replace("仅保存到工作稿", "正式保存的 Prompt", 1)+"\n", "version lost the original link text or was overwritten")
+check(json.loads((version/"version.json").read_bytes())["sha256"]==sha256(saved).hexdigest(), "version text digest mismatch")
 check(not list(root.rglob("*.sqlite*")), "new file vault depends on a legacy database")
-print("PASS: packaged app · 3 launches · inline cancellation · portable Markdown and files · reuse and collision safety · Prompt-only history")
+print("PASS: packaged app · 3 launches · inline cancellation · portable Markdown and files · reuse and collision safety · Prompt shares original links · Prompt-only history")
 PY
