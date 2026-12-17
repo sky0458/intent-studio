@@ -81,6 +81,8 @@ public struct MarkdownEditorConfiguration: Sendable {
     /// round-tripping, private syntax, automatic rich paste and opening URLs by default.
     public var standardMarkdownOnly = false
     var standardImageRange: NSRange?
+    public var interactiveObjects = false
+    var interactiveSourceOffset: Int?
     /// Opt-in constructs beyond pure markdown (e.g. `==highlight==`). Empty by
     /// default: unregistered syntax stays literal text. Order defines match
     /// precedence among extensions; built-in constructs always win first.

@@ -39,14 +39,24 @@ extension MarkdownStyler {
             }
             let urlRange = NSRange(location: urlStart, length: urlLength)
             let url = ctx.nsText.substring(with: urlRange)
-            let isActive = ctx.activeTokenIndices.contains(idx)
+            let isActive = ctx.configuration.interactiveObjects
+                ? (ctx.configuration.interactiveSourceOffset.map { NSLocationInRange($0, token.range) } ?? false)
+                : ctx.activeTokenIndices.contains(idx)
 
+            var preferred: MarkdownObjectAppearance?
             let pixelImage: NSImage?
             let image: NSImage
             if ctx.configuration.standardMarkdownOnly {
                 guard !isActive, let link = StandardMarkdownInspection.link(token, source: ctx.nsText) else { continue }
                 let eligible = ctx.configuration.standardImageRange.map { NSIntersectionRange($0, token.range).length > 0 } ?? false
-                if eligible {
+                if ctx.configuration.interactiveObjects {
+                    attrs.append((token.range, [.standardObject: link]))
+                    preferred = ctx.services.images.appearance(for: link, visible: eligible)
+                }
+                if case .badge(let title, let detail) = preferred {
+                    pixelImage = nil
+                    image = standardObjectCard(title, subtitle: detail, theme: ctx.configuration.theme)
+                } else if eligible {
                     pixelImage = ctx.services.images.image(for: EmbeddedImageRequest(name: url, standardLink: link))
                     if let pixelImage { image = pixelImage }
                     else if let size = ctx.services.images.retainedImageSize(for: link) {
@@ -67,6 +77,10 @@ extension MarkdownStyler {
                     // the viewport. Geometry is not tied to cache residency.
                     pixelImage = nil
                     image = NSImage(size: NSSize(width: 1024, height: 576), flipped: false) { _ in true }
+                } else if ctx.configuration.interactiveObjects {
+                    pixelImage = nil
+                    image = standardImagePlaceholder(link, status: ctx.services.images.placeholderStatus(for: link),
+                                                     reservesPhoto: false, theme: ctx.configuration.theme)
                 } else {
                     continue
                 }
@@ -90,7 +104,11 @@ extension MarkdownStyler {
 
             let minWidth = ctx.configuration.standardMarkdownOnly ? 1 : imageEmbedConfig.minimumWidth
             let imageSize = image.size
-            let targetWidth = min(max(imageSize.width, minWidth), maxWidth)
+            let available: CGFloat
+            if case .photo(let fraction, let custom) = preferred {
+                available = min(maxWidth, max(1, custom ?? maxWidth * min(1, max(0.10, fraction))))
+            } else { available = maxWidth }
+            let targetWidth = min(max(imageSize.width, minWidth), available)
             let scale = imageSize.width > 0 ? targetWidth / imageSize.width : 1
             let displayWidth = imageSize.width * scale
             let displayHeight = imageSize.height * scale
@@ -136,18 +154,66 @@ extension MarkdownStyler {
                     ]))
                 }
             }
+            if ctx.configuration.interactiveObjects, case .photo = preferred {
+                attrs.append((token.range, [.standardPhoto: true]))
+            }
             if ctx.configuration.standardMarkdownOnly, rendered, let pixelImage {
                 attrs.append((token.range, [.verifiedLocalImage: pixelImage]))
             }
             if !rendered {
                 if ctx.configuration.standardMarkdownOnly {
-                    appendInlineLocalImage(token, image: image, verified: pixelImage, maxWidth: maxWidth, ctx: ctx, attrs: &attrs)
+                    appendInlineLocalImage(token, image: image, verified: pixelImage, width: available, ctx: ctx, attrs: &attrs)
                 } else {
                     appendSecondaryMarkers(for: token, to: &attrs, theme: ctx.configuration.theme)
                 }
             }
         }
         return attrs
+    }
+
+    static func styleStandardObjects(_ ctx: StylingContext) -> [StyledRange] {
+        guard ctx.configuration.interactiveObjects else { return [] }
+        var result: [StyledRange] = []
+        for token in ctx.tokens where token.kind == .link && ctx.scopedRangesContain(token.range) {
+            guard let link = StandardMarkdownInspection.link(token, source: ctx.nsText),
+                  !(ctx.configuration.interactiveSourceOffset.map { NSLocationInRange($0, token.range) } ?? false) else { continue }
+            result.append((token.range, [.standardObject: link]))
+            let visible = ctx.configuration.standardImageRange.map { NSIntersectionRange($0, token.range).length > 0 } ?? false
+            let width = ctx.layoutBridge?.firstTextContainer?.containerSize.width ?? 320
+            switch ctx.services.images.appearance(for: link, visible: visible) {
+            case .badge(let title, let subtitle):
+                appendInlineLocalImage(token, image: standardObjectCard(title, subtitle: subtitle, theme: ctx.configuration.theme),
+                                       verified: nil, width: width - 10, ctx: ctx, attrs: &result)
+            case .thumbnail(let title, let fallback):
+                let request = EmbeddedImageRequest(name: link.href, standardLink: link)
+                let image = (visible ? ctx.services.images.image(for: request) : nil) ??
+                    standardObjectCard(title, subtitle: fallback, theme: ctx.configuration.theme)
+                appendInlineLocalImage(token, image: image, verified: nil, width: width - 10, ctx: ctx, attrs: &result)
+            default: break
+            }
+        }
+        return result
+    }
+
+    private static func standardObjectCard(_ title: String, subtitle: String?, theme: MarkdownEditorTheme) -> NSImage {
+        let label = NSAttributedString(string: String(title.prefix(130)), attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: theme.bodyText
+        ])
+        let detail = subtitle.map { NSAttributedString(string: String($0.prefix(80)), attributes: [
+            .font: NSFont.systemFont(ofSize: 10), .foregroundColor: theme.mutedText
+        ]) }
+        let width = min(430, max(84, (max(label.size().width, detail?.size().width ?? 0)) + 42))
+        let size = NSSize(width: width, height: detail == nil ? 27 : 43)
+        return NSImage(size: size, flipped: false) { rect in
+            theme.mutedText.withAlphaComponent(0.10).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
+            NSImage(systemSymbolName: "doc", accessibilityDescription: nil)?.draw(in: CGRect(x: 9, y: (rect.height - 14) / 2, width: 14, height: 14))
+            label.draw(with: NSRect(x: 31, y: detail == nil ? 5 : 21, width: rect.width - 42, height: 17),
+                       options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
+            detail?.draw(with: NSRect(x: 31, y: 6, width: rect.width - 42, height: 14),
+                         options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
+            return true
+        }
     }
 
     private static func standardImagePlaceholder(_ link: MarkdownLinkEvent, status: String, reservesPhoto: Bool, theme: MarkdownEditorTheme) -> NSImage {
@@ -169,9 +235,9 @@ extension MarkdownStyler {
     }
 
     private static func appendInlineLocalImage(_ token: MarkdownToken, image: NSImage, verified: NSImage?,
-        maxWidth: CGFloat, ctx: StylingContext, attrs: inout [StyledRange]) {
+        width: CGFloat, ctx: StylingContext, attrs: inout [StyledRange]) {
         guard token.range.length > 0, image.size.width > 0, image.size.height > 0 else { return }
-        let scale = min(1, min(maxWidth * 0.60 / image.size.width, 120 / image.size.height))
+        let scale = min(1, width / image.size.width)
         let bounds = CGRect(x: 0, y: 0, width: image.size.width * scale, height: image.size.height * scale)
         let anchor = NSRange(location: token.range.location, length: 1)
         let font = ctx.latexMarkerFont

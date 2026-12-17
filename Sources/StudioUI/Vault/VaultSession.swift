@@ -410,14 +410,14 @@ public final class VaultSession {
         notify("新附件将保存到「\(relative)」，旧链接未更改")
     }
 
-    func paste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement) async throws {
+    func paste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, replacing: Bool = false) async throws {
         guard let store, let demand else { return }
         try flush(part)
         guard let shown = buffer(part).baseline else { throw VaultError.missingLibrary }
         let captured = selectionID
         do {
             let value = try await Task.detached {
-                try store.paste(items, at: range, into: demand, document: part, expecting: shown)
+                try store.paste(items, at: range, into: demand, document: part, expecting: shown, replacingReference: replacing)
             }.value
             guard self.store === store, selectionID == captured else { return }
             applyAttachment(value, previous: shown, to: part)
@@ -464,16 +464,21 @@ public final class VaultSession {
         startPaste(items, at: attachmentInsertion(in: .requirement), into: .requirement, selection: selection)
     }
 
-    func startPaste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, selection: UUID) {
+    func startReplacement(_ file: URL, range: NSRange, in part: VaultDocument, selection: UUID) {
+        startPaste([.file(file)], at: range, into: part, selection: selection, replacing: true)
+    }
+
+    func startPaste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, selection: UUID,
+                    replacing: Bool = false) {
         guard selectionID == selection, demand != nil, progress == nil else { return }
         let length = buffer(part).text.utf16.count
         let start = max(0, min(range.location, length))
         let end = start + max(0, min(range.length, length - start))
-        let insertion = NSRange(location: end, length: 0)
+        let insertion = replacing ? range : NSRange(location: end, length: 0)
         importing = part
         progress = "正在为\(part.title)落盘附件"
         Task {
-            do { try await paste(items, at: insertion, into: part) }
+            do { try await paste(items, at: insertion, into: part, replacing: replacing) }
             catch { self.error = error.localizedDescription }
             importing = nil
             progress = nil

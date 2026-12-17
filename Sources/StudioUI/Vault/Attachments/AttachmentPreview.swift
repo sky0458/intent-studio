@@ -1,0 +1,620 @@
+import AppKit
+import AVKit
+import ImageIO
+import MarkdownEngine
+import PDFKit
+import QuickLookUI
+import StudioCore
+import SwiftUI
+
+/// Verified input streams are published into a disposable directory for native frameworks
+/// that only accept filesystem URLs. The original path cannot be swapped under Quick Look.
+final class AttachmentPreviewLease: @unchecked Sendable {
+    let directory: URL
+    let url: URL
+    init(info: AttachmentInfo, reference: MarkdownReference, vault: VaultStore, demand: VaultDemand) throws {
+        guard info.bytes <= 256 * 1024 * 1024 else {
+            throw VaultError.invalid("原件超过快速预览预算。可以用系统应用打开原件。")
+        }
+        let root = FileManager.default.temporaryDirectory.appending(path: "IntentStudio-Preview-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        self.directory = root
+        self.url = root.appending(path: info.attachment.filename)
+        do { try vault.exportAttachment(reference, demand: demand, to: url) }
+        catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
+final class PreviewPDFDocument: @unchecked Sendable {
+    let pdf: PDFDocument
+    init(_ bytes: Data) throws {
+        guard let pdf = PDFDocument(data: bytes), pdf.pageCount > 0, !pdf.isLocked else {
+            throw VaultError.invalid("PDF 已损坏、受密码保护或没有可预览页。")
+        }
+        self.pdf = pdf
+    }
+}
+
+enum AttachmentPreviewContent: Sendable {
+    case picture(CGImage, width: Int, height: Int)
+    case pdf(PreviewPDFDocument)
+    case text(String, truncated: Bool)
+    case table(PreviewTable)
+    case quickLook(AttachmentPreviewLease)
+    case player(AttachmentPreviewLease)
+    case file
+}
+
+enum AttachmentPreviewProvider {
+    static func load(_ info: AttachmentInfo, reference: MarkdownReference, vault: VaultStore,
+                     demand: VaultDemand) throws -> AttachmentPreviewContent {
+        try Task.checkCancellation()
+        switch info.kind {
+        case .image:
+            let image = try vault.originalImage(reference, demand: demand)
+            let metadata = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(image.bytes as CFData, metadata) else { throw VaultError.missing }
+            try Task.checkCancellation()
+            let full = image.width * image.height <= 16_000_000
+            let options = [kCGImageSourceThumbnailMaxPixelSize: 3072, kCGImageSourceCreateThumbnailFromImageAlways: true,
+                           kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            let result = full ? CGImageSourceCreateImageAtIndex(source, 0, metadata) : CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+            guard let result else { throw VaultError.damaged(info.attachment.filename) }
+            return .picture(result, width: image.width, height: image.height)
+        case .pdf:
+            return .pdf(try PreviewPDFDocument(vault.readAttachment(reference, demand: demand, limit: 48 * 1024 * 1024)))
+        case .text:
+            let maximum = 128 * 1024
+            let bytes = try vault.readAttachment(reference, demand: demand, limit: maximum, prefix: true)
+            let text = String(decoding: bytes, as: UTF8.self)
+            guard !text.utf8.contains(0) else { throw VaultError.invalid("这个文本文件不是可预览的 UTF-8 文本。") }
+            let lines = text.split(separator: "\n", maxSplits: 480, omittingEmptySubsequences: false)
+            return .text(lines.prefix(480).joined(separator: "\n"), truncated: info.bytes > bytes.count || lines.count > 480)
+        case .table where ["csv", "tsv"].contains(info.url.pathExtension.lowercased()):
+            let bytes = try vault.readAttachment(reference, demand: demand, limit: 128 * 1024, prefix: true)
+            return .table(try PreviewTable(bytes, delimiter: info.url.pathExtension.lowercased() == "tsv" ? "\t" : ",",
+                                           limited: info.bytes > bytes.count))
+        case .table, .office:
+            return .quickLook(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
+        case .audio, .video:
+            return .player(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
+        case .archive where ["zip"].contains(info.url.pathExtension.lowercased()):
+            return .quickLook(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
+        case .file where ["ics", "vcf", "font", "ttf", "otf"].contains(info.url.pathExtension.lowercased()):
+            return .quickLook(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
+        case .archive, .file:
+            return .file
+        }
+    }
+}
+
+/// Bounded CSV/TSV, including traditional quoted records and quoted newlines.
+/// Incomplete tails from a bounded read are omitted, never mistaken for complete records.
+struct PreviewTable: Sendable {
+    let rows: [[String]]
+    let truncated: Bool
+
+    init(_ bytes: Data, delimiter: Character, limited: Bool = false) throws {
+        let raw = String(decoding: bytes, as: UTF8.self)
+        guard !raw.utf8.contains(0) else { throw VaultError.invalid("不是可读取的 CSV/TSV。") }
+        let text = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var records: [[String]] = [], row: [String] = [], field = "", quote = false, cut = limited
+        var input = text[...]
+        if input.first == "\u{FEFF}" { input.removeFirst() }
+        var consumed = 0
+        func endField() {
+            if row.count < 24 { row.append(field) } else { cut = true }
+            field.removeAll(keepingCapacity: true)
+            consumed = 0
+        }
+        while let char = input.popFirst() {
+            if records.count >= 100 { cut = true; break }
+            if quote {
+                if char == "\"" {
+                    if input.first == "\"" { input.removeFirst(); if consumed < 4096 { field.append("\""); consumed += 1 } else { cut = true } }
+                    else { quote = false }
+                } else if consumed < 4096 { field.append(char); consumed += 1 } else { cut = true }
+            } else if char == delimiter {
+                endField()
+            } else if char == "\n" {
+                endField(); records.append(row); row.removeAll(keepingCapacity: true)
+            } else if char == "\"", field.isEmpty {
+                quote = true
+            } else if consumed < 4096 {
+                field.append(char); consumed += 1
+            } else { cut = true }
+        }
+        if !quote, !limited, records.count < 100, !row.isEmpty || !field.isEmpty {
+            endField(); records.append(row)
+        } else if quote && !limited && !cut { throw VaultError.invalid("表格包含没有闭合的引号。") }
+        rows = records
+        truncated = cut
+    }
+
+    static func serialized(_ rows: [[String]], delimiter: String) -> String {
+        rows.map { row in row.map { cell in
+            guard cell.contains(delimiter) || cell.contains("\n") || cell.contains("\r") || cell.contains("\"") else { return cell }
+            return "\"" + cell.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }.joined(separator: delimiter) }.joined(separator: "\n")
+    }
+}
+
+struct AttachmentPreview: View {
+    let request: AttachmentPreviewRequest
+    let controller: AttachmentInteraction
+    @Environment(\.dismiss) private var dismiss
+    @State private var index: Int
+    @State private var content: AttachmentPreviewContent?
+    @State private var facts: AttachmentInfo?
+    @State private var error: String?
+    @State private var fit = true
+    @State private var zoom = 1.0
+    @State private var pan = CGSize.zero
+    @GestureState private var drag = CGSize.zero
+    @State private var fullscreen: StillFullscreenWindow?
+
+    init(request: AttachmentPreviewRequest, controller: AttachmentInteraction) {
+        self.request = request; self.controller = controller
+        _index = State(initialValue: request.start)
+    }
+
+    private var link: MarkdownLinkEvent { request.links[index] }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(link.title).font(.headline).lineLimit(1)
+                    if let facts { Text(ByteCountFormatter.string(fromByteCount: facts.bytes, countStyle: .file)).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer()
+                if request.links.count > 1 {
+                    Button("上一张", systemImage: "chevron.left") { index -= 1 }.labelStyle(.iconOnly).disabled(index == 0)
+                    Text("\(index + 1)/\(request.links.count)").font(.caption.monospacedDigit())
+                    Button("下一张", systemImage: "chevron.right") { index += 1 }.labelStyle(.iconOnly).disabled(index + 1 == request.links.count)
+                }
+                if case .picture(let pixels, _, _) = content {
+                    Button("缩小", systemImage: "minus.magnifyingglass") { zoom = max(0.1, zoom / 1.25) }.labelStyle(.iconOnly)
+                    Button("适合窗口") { fit = true; zoom = 1; pan = .zero }
+                    Button("100%") { fit = false; zoom = 1; pan = .zero }
+                    Button("放大", systemImage: "plus.magnifyingglass") { zoom = min(8, zoom * 1.25) }.labelStyle(.iconOnly)
+                    Button("全屏", systemImage: "arrow.up.left.and.arrow.down.right") {
+                        fullscreen?.close()
+                        fullscreen = StillFullscreenWindow(pixels)
+                        fullscreen?.makeKeyAndOrderFront(nil)
+                    }.labelStyle(.iconOnly)
+                }
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(10).background(Color.rail)
+            Divider()
+            stage.frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            HStack {
+                Button("在 Finder 中显示") { controller.session?.revealMarkdown(link.reference, selection: controller.selection) }
+                Button("打开原件") { controller.session?.openMarkdown(link.reference, selection: controller.selection) }
+                Spacer()
+                if link.image {
+                    Button("复制原图") { controller.copy([link], board: .general) }.disabled(facts == nil)
+                }
+                Button("复制原始文件") { controller.copy([link], board: .general, images: false) }.disabled(facts == nil)
+            }.padding(10).background(Color.rail)
+        }.frame(minWidth: 590, idealWidth: 820, minHeight: 410, idealHeight: 650)
+            .task(id: index) {
+                content = nil; facts = nil; error = nil; fit = true; zoom = 1; pan = .zero
+                let reference = link.reference, vault = controller.vault, demand = controller.demand
+                let work = Task.detached {
+                    let info = try vault.attachmentInfo(reference, demand: demand)
+                    let content = try AttachmentPreviewProvider.load(info, reference: reference, vault: vault, demand: demand)
+                    return (info, content)
+                }
+                do {
+                    let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                    guard !Task.isCancelled, controller.current else { return }
+                    facts = result.0; content = result.1
+                } catch is CancellationError {}
+                catch {
+                    guard !Task.isCancelled, controller.current else { return }
+                    self.error = error.localizedDescription
+                }
+            }
+            .onDisappear { fullscreen?.close(); fullscreen = nil }
+    }
+
+    @ViewBuilder private var stage: some View {
+        if let content {
+            switch content {
+            case .picture(let pixels, let width, let height):
+                GeometryReader { bounds in
+                    let scale = fit ? max(0.02, min(1, min((bounds.size.width - 18) / CGFloat(width),
+                                                        (bounds.size.height - 18) / CGFloat(height)))) : 1
+                    Image(decorative: pixels, scale: 1).resizable().scaledToFit()
+                        .frame(width: CGFloat(width) * scale * zoom, height: CGFloat(height) * scale * zoom)
+                        .offset(x: pan.width + drag.width, y: pan.height + drag.height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                        .gesture(DragGesture().updating($drag) { value, state, _ in state = value.translation }
+                            .onEnded { pan.width += $0.translation.width; pan.height += $0.translation.height })
+                        .gesture(MagnifyGesture().onEnded { zoom = min(8, max(0.1, zoom * $0.magnification)) })
+                        .background(WheelZoom { delta in zoom = min(8, max(0.1, zoom * exp(delta * 0.012))) })
+                        .accessibilityLabel("\(link.title) · \(width) × \(height)")
+                }
+            case .pdf(let document):
+                StatefulPDFPreview(doc: document)
+            case .text(let value, let truncated):
+                CodeAttachmentPreview(text: value, suffix: facts?.url.pathExtension, truncated: truncated, copyFull: copyText)
+            case .table(let table):
+                TableAttachmentPreview(table: table)
+            case .quickLook(let url):
+                NativeQuickLook(lease: url)
+            case .player(let lease):
+                MediaAttachmentPreview(lease: lease, video: facts?.kind == .video)
+            case .file:
+                ContentUnavailableView("文件原件", systemImage: "doc", description: Text("可打开、复制或另存，不自动运行文件。"))
+            }
+        } else if let error {
+            ContentUnavailableView("不能快速预览", systemImage: "exclamationmark.triangle", description: Text(error))
+        } else {
+            ProgressView("读取本地原件…")
+        }
+    }
+
+    private func copyText() {
+        let vault = controller.vault, demand = controller.demand, reference = link.reference
+        let board = NSPasteboard.general, revision = board.changeCount
+        Task {
+            do {
+                let text = try await Task.detached {
+                    String(decoding: try vault.readAttachment(reference, demand: demand, limit: 8 * 1024 * 1024), as: UTF8.self)
+                }.value
+                guard controller.current, board.changeCount == revision else { return }
+                AttachmentClipboard.copyText(text, to: board)
+            } catch { controller.session?.error = error.localizedDescription }
+        }
+    }
+}
+
+private final class StillFullscreenWindow: NSWindow {
+    init(_ image: CGImage) {
+        let screen = NSScreen.main
+        super.init(contentRect: screen?.frame ?? NSRect(x: 50, y: 50, width: 850, height: 600),
+                   styleMask: [.borderless], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        backgroundColor = .black
+        level = .floating
+        let view = NSImageView(image: NSImage(cgImage: image, size: .zero))
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.imageAlignment = .alignCenter
+        contentView = view
+    }
+    override var canBecomeKey: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { close() } else { super.keyDown(with: event) }
+    }
+}
+
+private struct WheelZoom: NSViewRepresentable {
+    let update: (CGFloat) -> Void
+    func makeNSView(context: Context) -> Tracking { Tracking() }
+    func updateNSView(_ nsView: Tracking, context: Context) { nsView.zoom = update }
+    final class Tracking: NSView {
+        var zoom: ((CGFloat) -> Void)?
+        var monitor: Any?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+            if window != nil {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                    guard let self, let window, event.window === window, bounds.contains(convert(event.locationInWindow, from: nil)) else { return event }
+                    zoom?(event.scrollingDeltaY)
+                    return nil
+                }
+            }
+        }
+    }
+}
+
+private struct StatefulPDFPreview: View {
+    let doc: PreviewPDFDocument
+    @State private var page = 1
+    @State private var zoom: CGFloat = 1
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("上一页") { page -= 1 }.disabled(page <= 1)
+                Text("\(page) / \(doc.pdf.pageCount) 页").monospacedDigit()
+                Button("下一页") { page += 1 }.disabled(page >= doc.pdf.pageCount)
+                Button("−") { zoom = max(0.2, zoom / 1.2) }.accessibilityLabel("缩小 PDF")
+                Button("+") { zoom = min(5, zoom * 1.2) }.accessibilityLabel("放大 PDF")
+            }.padding(6)
+            PDFPane(doc: doc, page: page, zoom: zoom)
+        }
+    }
+}
+
+private struct PDFPane: NSViewRepresentable {
+    let doc: PreviewPDFDocument; let page: Int; let zoom: CGFloat
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.document = doc.pdf
+        view.displayMode = .singlePageContinuous
+        view.autoScales = true
+        return view
+    }
+    func updateNSView(_ view: PDFView, context: Context) {
+        if view.document !== doc.pdf { view.document = doc.pdf }
+        if let pdfPage = doc.pdf.page(at: page - 1), view.currentPage !== pdfPage { view.go(to: pdfPage) }
+        view.scaleFactor = max(view.minScaleFactor, min(zoom, view.maxScaleFactor))
+    }
+}
+
+private struct NativeQuickLook: NSViewRepresentable {
+    let lease: AttachmentPreviewLease
+    final class Item: NSObject, QLPreviewItem {
+        let lease: AttachmentPreviewLease
+        init(_ lease: AttachmentPreviewLease) { self.lease = lease }
+        var previewItemURL: URL? { lease.url }
+    }
+    final class Coordinator { var item: Item? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> QLPreviewView { QLPreviewView(frame: .zero, style: .normal) }
+    func updateNSView(_ view: QLPreviewView, context: Context) {
+        if context.coordinator.item?.lease.url != lease.url {
+            context.coordinator.item = Item(lease)
+            view.previewItem = context.coordinator.item
+        }
+    }
+    static func dismantleNSView(_ view: QLPreviewView, coordinator: Coordinator) {
+        view.previewItem = nil
+        coordinator.item = nil
+    }
+}
+
+@MainActor private enum ActiveAttachmentMedia {
+    static weak var player: AVPlayer?
+    static func claim(_ new: AVPlayer) {
+        if let old = player, old !== new { old.pause(); old.replaceCurrentItem(with: nil) }
+        player = new
+    }
+}
+
+private struct MediaAttachmentPreview: View {
+    let lease: AttachmentPreviewLease
+    let video: Bool
+    @State private var player = AVPlayer()
+    @State private var speed: Float = 1
+    @State private var volume: Float = 0.7
+    @State private var duration: Double = 0
+    @State private var waveform: [CGFloat] = []
+    @State private var waveformTask: Task<Void, Never>?
+    var body: some View {
+        VStack {
+            NativePlayer(player: player, fullScreen: video)
+            if !video, !waveform.isEmpty {
+                Canvas { context, size in
+                    let step = size.width / CGFloat(waveform.count)
+                    for (i, value) in waveform.enumerated() {
+                        let height = max(1, value * size.height)
+                        let line = CGRect(x: CGFloat(i) * step, y: (size.height - height) / 2, width: max(1, step - 2), height: height)
+                        context.fill(Path(roundedRect: line, cornerRadius: 1), with: .color(.accentColor))
+                    }
+                }.frame(height: 43).padding(.horizontal, 10).accessibilityLabel("音频波形")
+            }
+            HStack {
+                Button("播放") { ActiveAttachmentMedia.claim(player); player.rate = speed }
+                Button("暂停") { player.pause() }
+                if duration.isFinite && duration > 0 { Text(Duration.seconds(duration).formatted(.time(pattern: .minuteSecond))) }
+                if !video && waveform.isEmpty { Button("显示波形", action: computeWaveform) }
+                Picker("倍速", selection: $speed) {
+                    ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { Text("\($0, specifier: "%g")×").tag($0) }
+                }.frame(maxWidth: 125).onChange(of: speed) { _, new in if player.rate != 0 { player.rate = new } }
+                Slider(value: $volume, in: 0...1).frame(width: 100).accessibilityLabel("音量")
+                    .onChange(of: volume) { _, new in player.volume = new }
+            }.padding(8)
+        }.task(id: lease.url) {
+            ActiveAttachmentMedia.claim(player)
+            let asset = AVURLAsset(url: lease.url)
+            player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+            player.volume = volume
+            if let size = try? await asset.load(.duration), !Task.isCancelled {
+                duration = size.seconds
+            }
+        }.onDisappear { player.pause(); player.replaceCurrentItem(with: nil); waveformTask?.cancel() }
+    }
+
+    private func computeWaveform() {
+        let lease = self.lease
+        waveformTask?.cancel()
+        waveformTask = Task {
+            let work = Task.detached(priority: .utility) {
+                try AudioPreviewWaveforms.read(lease.url)
+            }
+            let bars = try? await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            if !Task.isCancelled { waveform = bars ?? [] }
+        }
+    }
+}
+
+enum AudioPreviewWaveforms {
+    private final class Bars: NSObject { let values: [CGFloat]; init(_ values: [CGFloat]) { self.values = values } }
+    nonisolated(unsafe) private static let cache: NSCache<NSURL, Bars> = {
+        let cache = NSCache<NSURL, Bars>(); cache.countLimit = 8; return cache
+    }()
+    static func read(_ url: URL) throws -> [CGFloat] {
+        if let previous = cache.object(forKey: url as NSURL) { return previous.values }
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                             frameCapacity: 1536) else { return [] }
+        let count = min(96, Int(file.length))
+        var values: [CGFloat] = []
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let position = (file.length / Int64(count)) * Int64(i)
+            file.framePosition = position
+            try file.read(into: buffer, frameCount: min(buffer.frameCapacity, AVAudioFrameCount(min(file.length - position, 1536))))
+            guard let channels = buffer.floatChannelData else { return [] }
+            var peak: Float = 0
+            for channel in 0..<min(2, Int(buffer.format.channelCount)) {
+                let n = min(Int(buffer.frameLength), 1536)
+                for frame in stride(from: 0, to: n, by: 4) { peak = max(peak, abs(channels[channel][frame])) }
+            }
+            values.append(CGFloat(min(1, peak)))
+        }
+        cache.setObject(Bars(values), forKey: url as NSURL)
+        return values
+    }
+}
+
+private struct NativePlayer: NSViewRepresentable {
+    let player: AVPlayer; let fullScreen: Bool
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.showsFullScreenToggleButton = fullScreen
+        return view
+    }
+    func updateNSView(_ view: AVPlayerView, context: Context) { if view.player !== player { view.player = player } }
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
+}
+
+private struct CodeAttachmentPreview: View {
+    let text: String; let suffix: String?; let truncated: Bool; let copyFull: () -> Void
+    @State private var numbers = true
+    @State private var wraps = false
+    var body: some View {
+        VStack(spacing: 5) {
+            HStack {
+                Toggle("行号", isOn: $numbers).toggleStyle(.checkbox)
+                Toggle("自动换行", isOn: $wraps).toggleStyle(.checkbox)
+                if truncated { Text("仅展示文件前部").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button("复制全部文本", action: copyFull)
+            }.padding(.horizontal, 10)
+            CodePane(text: text, suffix: suffix, numbers: numbers, wraps: wraps)
+        }
+    }
+}
+
+private extension NSAttributedString.Key {
+    static let previewLineLabel = NSAttributedString.Key("IntentStudio.PreviewLineLabel")
+}
+
+private final class SelectableCodeText: NSTextView {
+    override func copy(_ sender: Any?) {
+        let selection = selectedRange()
+        guard selection.length > 0, let store = textStorage else { return }
+        var values = ""
+        store.enumerateAttribute(.previewLineLabel, in: selection) { prefix, range, _ in
+            if prefix == nil { values.append((store.string as NSString).substring(with: range)) }
+        }
+        AttachmentClipboard.copyText(values, to: .general)
+    }
+}
+
+private struct CodePane: NSViewRepresentable {
+    let text: String; let suffix: String?; let numbers: Bool; let wraps: Bool
+    final class Coordinator { var text = ""; var suffix: String?; var numbers = false; var wraps = false }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        let editor = SelectableCodeText(frame: .zero)
+        editor.isEditable = false
+        editor.isSelectable = true
+        editor.isVerticallyResizable = true
+        editor.autoresizingMask = [.width]
+        editor.minSize = .zero
+        editor.maxSize = NSSize(width: 120_000, height: 120_000)
+        editor.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        scroll.hasVerticalScroller = true
+        scroll.documentView = editor
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let editor = scroll.documentView as? NSTextView else { return }
+        if context.coordinator.text == text, context.coordinator.suffix == suffix,
+           context.coordinator.numbers == numbers, context.coordinator.wraps == wraps { return }
+        context.coordinator.text = text; context.coordinator.suffix = suffix
+        context.coordinator.numbers = numbers; context.coordinator.wraps = wraps
+        scroll.hasHorizontalScroller = !wraps
+        editor.isHorizontallyResizable = !wraps
+        editor.textContainer?.widthTracksTextView = wraps
+        editor.textContainer?.containerSize = NSSize(width: wraps ? scroll.bounds.width : 120_000, height: .greatestFiniteMagnitude)
+        let painted = NativePromptHighlight().highlight(code: text, language: suffix)
+        let style: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)]
+        let output = NSMutableAttributedString()
+        if numbers {
+            let ns = text as NSString
+            var pos = 0, line = 1
+            while pos < ns.length {
+                let range = ns.lineRange(for: NSRange(location: pos, length: 0))
+                output.append(NSAttributedString(string: String(format: "%4d  ", line),
+                                                 attributes: style.merging([.foregroundColor: NSColor.secondaryLabelColor, .previewLineLabel: true]) { $1 }))
+                output.append(painted?.attributedSubstring(from: range) ?? NSAttributedString(string: ns.substring(with: range), attributes: style))
+                pos = NSMaxRange(range); line += 1
+            }
+        } else { output.append(painted ?? NSAttributedString(string: text, attributes: style)) }
+        output.addAttributes(style, range: NSRange(location: 0, length: output.length))
+        editor.textStorage?.setAttributedString(output)
+    }
+}
+
+private struct TableAttachmentPreview: View {
+    struct Cell: Hashable { let r: Int; let c: Int }
+    let table: PreviewTable
+    @State private var selected: Set<Cell> = []
+    @State private var anchor: Cell?
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(table.truncated ? "仅预览前 100 行、24 列及有限单元格大小" : "\(table.rows.count) 行")
+                    .foregroundStyle(.secondary).font(.caption)
+                Spacer()
+                Button("复制 TSV") { copy("\t") }
+                Button("复制 CSV") { copy(",") }
+            }.padding(.horizontal, 10)
+            ScrollView([.horizontal, .vertical]) {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(table.rows.indices, id: \.self) { row in
+                        HStack(spacing: 1) {
+                            ForEach(table.rows[row].indices, id: \.self) { col in
+                                let cell = Cell(r: row, c: col)
+                                Text(table.rows[row][col]).lineLimit(1)
+                                    .frame(width: 132, height: 22, alignment: .leading).padding(.horizontal, 5)
+                                    .background(selected.contains(cell) ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.06))
+                                    .onTapGesture { pick(cell) }
+                                    .accessibilityAddTraits(selected.contains(cell) ? .isSelected : [])
+                            }
+                        }
+                    }
+                }.padding(6)
+            }
+        }
+    }
+    private func pick(_ cell: Cell) {
+        let flags = NSApp.currentEvent?.modifierFlags ?? []
+        if flags.contains(.shift), let anchor {
+            selected = Set((min(cell.r, anchor.r)...max(cell.r, anchor.r)).flatMap { row in
+                (min(cell.c, anchor.c)...max(cell.c, anchor.c)).map { Cell(r: row, c: $0) }
+            })
+        } else if flags.contains(.command) {
+            if !selected.insert(cell).inserted { selected.remove(cell) }
+            anchor = cell
+        } else { selected = [cell]; anchor = cell }
+    }
+    private func copy(_ delimiter: String) {
+        var values = table.rows
+        if let top = selected.map(\.r).min(), let bottom = selected.map(\.r).max(),
+           let left = selected.map(\.c).min(), let right = selected.map(\.c).max() {
+            values = (top...bottom).map { row in
+                (left...right).map { col in
+                    selected.contains(Cell(r: row, c: col)) && table.rows[row].indices.contains(col) ? table.rows[row][col] : ""
+                }
+            }
+        }
+        AttachmentClipboard.copyText(PreviewTable.serialized(values, delimiter: delimiter), to: .general)
+    }
+}

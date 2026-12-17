@@ -34,13 +34,15 @@ public struct MarkdownSourceSelection: Sendable {
     public var selected: ((NSRange) -> Void)?
     public var paste: ((NSPasteboard, NSRange) -> Bool)?
     public var drop: (([URL], NSRange) -> Bool)?
+    public var dropObject: ((NSDraggingInfo, NSRange) -> Bool)?
     public var activate: ((MarkdownLinkEvent) -> Void)?
+    public var objects: MarkdownObjectHost?
     public var mounted: ((NSTextView) -> Void)?
 
     public init() {}
 }
 
-public struct MarkdownLinkEvent: Sendable, Equatable {
+public struct MarkdownLinkEvent: Sendable, Hashable {
     public let href: String
     public let label: String
     public let range: NSRange
@@ -77,6 +79,10 @@ extension NativeTextViewCoordinator {
     func publishStandardSource(_ view: NSTextView) {
         let source = view.string
         guard !lastSyncedText.utf8.elementsEqual(source.utf8) else { return }
+        if let native = view as? NativeTextView, native.configuration.interactiveObjects {
+            native.setObjectSelection([])
+            native.clearObjectToolbar()
+        }
         lastSyncedText = source
         lastComputedStorage = source
         if !isApplyingHostSourceEdit { text = source }
@@ -107,19 +113,24 @@ extension NativeTextViewCoordinator {
     /// Native text replacement with a single explicit undo group; no source
     /// sanitization, rich-text conversion, smart punctuation or private transforms.
     @discardableResult
-    func replaceSource(_ view: NSTextView, range: NSRange, with replacement: String, actionName: String) -> Bool {
+    func replaceSource(_ view: NSTextView, range: NSRange, with replacement: String, actionName: String,
+                       registerNativeUndo: Bool = true) -> Bool {
         guard !view.hasMarkedText(), let store = view.textStorage,
               range.location <= store.length, range.length <= store.length - range.location,
               !((view as? NativeTextView)?.compositionIsChanging ?? false) else { return false }
-        view.breakUndoCoalescing()
+        if registerNativeUndo { view.breakUndoCoalescing() }
         isProgrammaticEdit = true
         defer { isProgrammaticEdit = false }
-        guard view.shouldChangeText(in: range, replacementString: replacement) else { return false }
+        let allowed = registerNativeUndo ? view.shouldChangeText(in: range, replacementString: replacement)
+            : textView(view, shouldChangeTextIn: range, replacementString: replacement)
+        guard allowed else { return false }
         store.replaceCharacters(in: range, with: replacement)
         view.setSelectedRange(NSRange(location: range.location + replacement.utf16.count, length: 0))
         view.didChangeText()
-        view.undoManager?.setActionName(actionName)
-        view.breakUndoCoalescing()
+        if registerNativeUndo {
+            view.undoManager?.setActionName(actionName)
+            view.breakUndoCoalescing()
+        }
         return true
     }
 
@@ -180,6 +191,12 @@ extension NativeTextView {
             guard let self, reportedFocus == focus, let coordinator = delegate as? NativeTextViewCoordinator else { return }
             standardHost?.focused?(focus)
             guard !hasMarkedText(), !configuration.rawSourceMode else { return }
+            if !focus, configuration.interactiveObjects,
+               (window?.firstResponder as? NSView)?.isDescendant(of: self) != true {
+                if objects.source != nil { objectSource(nil) }
+                setObjectSelection([])
+                clearObjectToolbar()
+            }
             let source = string as NSString
             let selected = coordinator.nativeSelection(selectedRange(), in: source)
             if focus { standardHost?.selected?(selected) }
@@ -284,6 +301,7 @@ extension NativeTextViewCoordinator {
             editor.ensureVisibleLayout()
             defer {
                 editor.revealWideTablesNearViewport()
+                editor.updateObjectOverlay()
                 (editor.enclosingScrollView as? ClampedScrollView)?.settleSourceResizeAnchor(for: editor)
             }
             guard !editor.configuration.rawSourceMode, let next = editor.standardVisibleSourceRange() else { return }
@@ -309,6 +327,10 @@ extension NativeTextViewCoordinator {
                 let was = previous.map { NSIntersectionRange($0, token.range).length > 0 } ?? false
                 guard now != was || (now && refreshVisible) else { return nil }
                 return ns.paragraphRange(for: token.range)
+            }
+            if refreshVisible, self.configuration.interactiveObjects,
+               parsedDocument(for: source).tokens.contains(where: { $0.kind == .codeBlock && NSIntersectionRange($0.range, next).length > 0 }) {
+                ranges.append(next)
             }
             let layoutChanges = length >= Self.viewportStylingThreshold && next.length > 0
             if layoutChanges {

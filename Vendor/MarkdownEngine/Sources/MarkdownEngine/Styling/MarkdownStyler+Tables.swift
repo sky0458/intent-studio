@@ -340,7 +340,7 @@ extension MarkdownStyler {
     /// inline parsing runs) — so a cell holding `` `a \\| b` `` is one cell, not
     /// two. Splitting on the raw character silently truncated such a row to the
     /// header's column count.
-    private static func parseTableRow(_ line: String) -> [String] {
+    static func parseTableRow(_ line: String) -> [String] {
         var s = Substring(line.trimmingCharacters(in: .whitespaces))
         if s.hasPrefix("|") { s = s.dropFirst() }
         if s.hasSuffix("|"), !s.dropLast().hasSuffix("\\") { s = s.dropLast() }

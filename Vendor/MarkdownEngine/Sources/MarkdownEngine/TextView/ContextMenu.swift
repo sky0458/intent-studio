@@ -41,6 +41,13 @@ extension NativeTextViewWrapper.Coordinator {
             menu.removeItem(at: fontIndex)
         }
         if configuration.standardMarkdownOnly, let editor = textView as? NativeTextView {
+            if let link = editor.standardObject(at: editor.convert(event.locationInWindow, from: nil)),
+               let build = editor.standardHost?.objects?.menu {
+                editor.window?.makeFirstResponder(editor)
+                if !editor.objects.selected.contains(link) { editor.setObjectSelection([link]) }
+                editor.objects.selectionAnchor = link
+                return NativeTextView.objectMenu(build(editor.objects.selected, editor))
+            }
             let source = editor.string
             let ns = source as NSString
             if let token = parsedDocument(for: source).tokens.first(where: {

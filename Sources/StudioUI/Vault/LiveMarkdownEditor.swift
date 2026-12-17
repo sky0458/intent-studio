@@ -25,7 +25,6 @@ enum VaultEditorMode: String, CaseIterable, Identifiable {
 struct EditorModeMenu: View {
     let part: VaultDocument
     @Environment(VaultSession.self) private var model
-
     var body: some View {
         Menu {
             Picker("编辑模式", selection: Binding(get: { model.editorMode(part) }, set: { model.setEditorMode($0, for: part) })) {
@@ -39,128 +38,113 @@ struct EditorModeMenu: View {
     }
 }
 
-/// Exactly one AppKit editor per pane. All modes render this same text view.
+/// One native editor and one interaction scope per document/reading version.
 struct LiveMarkdownEditor: View {
     var part: VaultDocument
     var history: PromptReading?
     @Environment(VaultSession.self) private var model
-    @State private var selectedLink: MarkdownLinkEvent?
-    @State private var largeImage: MarkdownLinkEvent?
-    @State private var visibleImages: VaultVisibleImages?
-    @State private var focusSerial = 0
 
     var body: some View {
-        let selectionID = model.selectionID
-        let id = selectionID.uuidString + ":" + part.rawValue + (history.map { ":V\($0.version.number)" } ?? "")
-        let saved = history?.text.value
-        let buffer = model.buffer(part)
-        let mode = saved == nil ? model.editorMode(part) : .reading
+        let selection = model.selectionID
+        let id = selection.uuidString + ":" + part.rawValue + (history.map { ":V\($0.version.number)" } ?? "")
+        if let vault = model.store, let demand = model.demand {
+            AttachmentEditorSurface(part: part, history: history, selection: selection, id: id,
+                                    vault: vault, demand: demand, session: model).id(id)
+        }
+    }
+}
 
-        surface(id: id, selectionID: selectionID, buffer: buffer, saved: saved, mode: mode)
-            .task(id: id) {
-                visibleImages = model.store.flatMap { vault in model.demand.map { VaultVisibleImages(vault: vault, demand: $0) } }
+private struct AttachmentEditorSurface: View {
+    let part: VaultDocument
+    let history: PromptReading?
+    let selection: UUID
+    let id: String
+    let session: VaultSession
+    @State private var interactions: AttachmentInteraction
+    @AppStorage("IntentStudio.ImageDefaultSize") private var imageDefault = AttachmentDisplayMode.medium.rawValue
+
+    init(part: VaultDocument, history: PromptReading?, selection: UUID, id: String,
+         vault: VaultStore, demand: VaultDemand, session: VaultSession) {
+        self.part = part; self.history = history; self.selection = selection; self.id = id; self.session = session
+        _interactions = State(initialValue: AttachmentInteraction(vault: vault, demand: demand, part: part,
+            version: history?.version, selection: selection, session: session, defaultSize: .medium))
+    }
+
+    var body: some View {
+        let saved = history?.text.value
+        let buffer = session.buffer(part)
+        let mode = saved == nil ? session.editorMode(part) : .reading
+        surface(buffer: buffer, saved: saved, mode: mode)
+            .task {
+                interactions.updateDefault(AttachmentDisplayMode(rawValue: imageDefault) ?? .medium)
+                await interactions.load(saved ?? buffer.text)
             }
-            .sheet(isPresented: Binding(get: { largeImage != nil }, set: { if !$0 { largeImage = nil } })) {
-                if let largeImage {
-                    VaultLargeImagePreview(link: largeImage, selection: selectionID, edit: history == nil ? {
-                        model.setEditorMode(.live, for: part)
-                        model.requestCaret(largeImage.range, in: part)
-                        focusSerial += 1
-                    } : nil)
-                }
+            .onChange(of: imageDefault) { _, choice in
+                interactions.updateDefault(AttachmentDisplayMode(rawValue: choice) ?? .medium)
             }
-            .popover(isPresented: Binding(get: { selectedLink != nil }, set: { if !$0 { selectedLink = nil } })) {
-                if let selectedLink {
-                    attachmentActions(selectedLink, selection: selectionID).padding(13).frame(width: 305)
-                }
+            .onChange(of: buffer.text) { _, text in
+                if saved == nil { interactions.changed(text) }
+            }
+            .onDisappear { interactions.stop() }
+            .sheet(item: $interactions.preview) { request in
+                AttachmentPreview(request: request, controller: interactions)
             }
     }
 
-    private func surface(id: String, selectionID: UUID, buffer: EditorBuffer,
-                         saved: String?, mode: VaultEditorMode) -> NativeTextViewWrapper {
+    private func surface(buffer: EditorBuffer, saved: String?, mode: VaultEditorMode) -> NativeTextViewWrapper {
         var config = MarkdownEditorConfiguration()
         config.standardMarkdownOnly = true
+        config.interactiveObjects = true
         config.rawSourceMode = mode == .source
         config.spellChecking = .init(continuousSpellChecking: false, grammarChecking: false,
                                     automaticSpellingCorrection: false, automaticQuoteSubstitution: false)
         config.textInsets = .init(horizontal: 14, vertical: 12)
         config.lists.autoClosePairsEnabled = false
-        config.services = MarkdownEditorServices(
-            images: visibleImages as (any EmbeddedImageProvider)? ?? NoOpEmbeddedImageProvider(),
-            syntaxHighlighter: NativePromptHighlight())
+        config.services = MarkdownEditorServices(images: interactions.provider, syntaxHighlighter: NativePromptHighlight())
 
         let label = saved == nil ? part.title : "Prompt 历史"
         var view = NativeTextViewWrapper(
-            text: Binding(get: { saved ?? model.buffer(part).text }, set: { source in
-                guard saved == nil, selectionID == model.selectionID else { return }
-                model.edit(source, in: part)
+            text: Binding(get: { saved ?? session.buffer(part).text }, set: { source in
+                guard saved == nil, selection == session.selectionID else { return }
+                session.edit(source, in: part)
             }),
             configuration: config, fontName: "Helvetica Neue", fontSize: 14,
-            documentId: id, isEditable: mode != .reading && model.importing != part,
+            documentId: id, isEditable: mode != .reading && session.importing != part,
             fileDrop: EditorFileDrop(action: { _, _ in mode == .reading ? .refuse : .insert },
                                      markdown: { _ in nil }, handOff: { _ in })
         )
         var host = MarkdownEditorHost()
         host.accessibilityIdentifier = "vault-editor-" + label
         host.accessibilityLabel = label
-        host.mounted = { [visibleImages] view in visibleImages?.mount(view) }
-        host.activate = { [selectionID] event in
-            guard model.selectionID == selectionID else { return }
-            if event.image { largeImage = event } else { selectedLink = event }
-        }
+        host.mounted = { interactions.mount($0) }
+        host.objects = interactions.routing()
         if saved == nil {
-            host.focusSerial = focusSerial
             host.selection = MarkdownSourceSelection(serial: buffer.caretRequest, range: buffer.caret)
             host.sourceEdit = buffer.nativeEdit
-            host.selected = { [selectionID] range in
-                if model.selectionID == selectionID { model.setCaret(range, in: part) }
+            host.selected = { range in
+                if selection == session.selectionID { session.setCaret(range, in: part) }
             }
-            host.focused = { [selectionID] focus in
-                if focus, model.selectionID == selectionID { model.focus(part) }
+            host.focused = { focus in
+                if focus, selection == session.selectionID { session.focus(part) }
             }
-            host.paste = { [selectionID] pasteboard, range in
-                guard model.selectionID == selectionID, let files = VaultPasteboard.attachments(from: pasteboard) else { return false }
-                model.startPaste(files, at: range, into: part, selection: selectionID)
+            host.paste = { pasteboard, range in
+                guard selection == session.selectionID else { return false }
+                if interactions.pasteTicket(from: pasteboard, at: range) { return true }
+                guard let files = VaultPasteboard.attachments(from: pasteboard) else { return false }
+                session.startPaste(files, at: range, into: part, selection: selection)
                 return true
             }
-            host.drop = { [selectionID] urls, range in
-                guard model.selectionID == selectionID, model.progress == nil else { return false }
-                model.startPaste(urls.map(VaultImport.file), at: range, into: part, selection: selectionID)
+            host.drop = { urls, range in
+                guard selection == session.selectionID, session.progress == nil else { return false }
+                session.startPaste(urls.map(VaultImport.file), at: range, into: part, selection: selection)
                 return true
             }
+            host.dropObject = { sender, range in interactions.drop(sender, at: range) }
         }
         view.standardHost = host
         return view
     }
-
-    private func attachmentActions(_ link: MarkdownLinkEvent, selection: UUID) -> some View {
-        let reference = MarkdownReference(href: link.href, label: link.label, image: link.image)
-        return VStack(alignment: .leading, spacing: 9) {
-            Text(link.label.isEmpty ? link.href : link.label).font(.headline).lineLimit(2)
-            HStack {
-                Button("在 Finder 显示") { model.revealMarkdown(reference, selection: selection) }
-                Button("打开原件…") { model.openMarkdown(reference, selection: selection) }
-            }
-            HStack {
-                let document = history?.text.value ?? model.buffer(part).text
-                Button("复制 Markdown 链接") {
-                    if let range = Range(link.range, in: document) {
-                        model.copySource(String(document[range]), to: .general)
-                    }
-                }
-                if history == nil {
-                    Button("编辑链接") {
-                        model.setEditorMode(.live, for: part)
-                        model.requestCaret(link.range, in: part)
-                        selectedLink = nil
-                        focusSerial += 1
-                    }
-                }
-            }
-        }
-    }
 }
-
 struct NativePromptHighlight: SyntaxHighlighter {
     var appearanceDidChangeNotification: Notification.Name? { nil }
     func backgroundColor() -> NSColor { NSColor.secondaryLabelColor.withAlphaComponent(0.065) }

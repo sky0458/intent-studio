@@ -61,6 +61,10 @@ extension MarkdownStyler {
         var inlineLatexIndexed: [IndexedToken] { classified?.inlineLatex ?? Self.indexed(tokens, .inlineLatex) }
         var blockLatexIndexed: [IndexedToken] { classified?.blockLatex ?? Self.indexed(tokens, .blockLatex) }
         var imageEmbedIndexed: [IndexedToken] { classified?.imageEmbed ?? Self.indexed(tokens, .imageEmbed) }
+        func scopedRangesContain(_ range: NSRange) -> Bool {
+            guard let bounds = scopeBounds else { return true }
+            return range.location < bounds.hi && NSMaxRange(range) > bounds.lo
+        }
         var imageLinkIndexed: [IndexedToken] { classified?.imageLink ?? Self.indexed(tokens, .imageLink) }
         var tableIndexed: [IndexedToken] { classified?.table ?? Self.indexed(tokens, .table) }
 
@@ -166,6 +170,7 @@ enum MarkdownStyler {
             if pos > cursor, !active.isEmpty {
                 var attrs = base
                 for idx in active {
+                    if ranges[idx].attributes[.standardFold] as? Int == 2 { attrs = base }
                     attrs.merge(ranges[idx].attributes) { _, newer in newer }
                 }
                 let run = NSRange(location: cursor, length: pos - cursor)
@@ -238,8 +243,13 @@ enum MarkdownStyler {
         result += styleInlineLatex(ctx)
         result += styleImageEmbeds(ctx)
         result += styleImageLinks(ctx)
+        result += styleStandardObjects(ctx)
         let imgMs = Double(DispatchTime.now().uptimeNanoseconds - imgT0) / 1_000_000
         result += styleTables(ctx)
+        if configuration.interactiveObjects {
+            result += styleStandardRegions(source: ctx.nsText,
+                blocks: precomputedBlocks ?? BlockParser.parse(text, registry: .standard), context: ctx)
+        }
         PerfTrace.note { "  styleAttributes: ast=\(String(format: "%.2f", astMs))ms latex+img4=\(String(format: "%.2f", imgMs))ms styledRanges=\(result.count)" }
         return result
     }

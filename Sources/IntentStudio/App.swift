@@ -66,5 +66,6 @@ struct IntentStudioApp: App {
                     Button("保存两个工作稿") { workspace.saveWorkingFiles() }.keyboardShortcut("s")
                 }
             }
+        Settings { IntentStudioPreferences() }
     }
 }

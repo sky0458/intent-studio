@@ -1009,6 +1009,7 @@ extension NativeTextViewCoordinator {
 
     public func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if configuration.standardMarkdownOnly, textView.hasMarkedText() { return false }
+        if let native = textView as? NativeTextView, native.standardObjectCommand(commandSelector) { return true }
         // Raw mode: default key handling (no ⇧⇥ outdent, no preview routing).
         if configuration.rawSourceMode { return false }
         if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
@@ -1042,7 +1043,7 @@ extension NativeTextViewCoordinator {
         if configuration.standardMarkdownOnly, let native = textView as? NativeTextView {
             // Only a host-owned safe action can activate a link. Never let
             // NSTextView, NSWorkspace, or Data Detectors open pasted content.
-            native.activateStandardLink(at: charIndex)
+            if !configuration.interactiveObjects { native.activateStandardLink(at: charIndex) }
             return true
         }
         // Edit zone: a click on the outer ~30% of a link's first/last visible char places the caret

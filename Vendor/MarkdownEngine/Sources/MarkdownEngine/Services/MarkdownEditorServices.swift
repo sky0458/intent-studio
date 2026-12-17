@@ -86,11 +86,15 @@ public protocol EmbeddedImageProvider: Sendable {
     func fingerprint() -> AnyHashable
     func placeholderStatus(for link: MarkdownLinkEvent) -> String
     func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize?
+    func appearance(for link: MarkdownLinkEvent, visible: Bool) -> MarkdownObjectAppearance?
+    func presentation(for region: MarkdownRegion) -> MarkdownRegionPresentation?
 }
 
 public extension EmbeddedImageProvider {
     func placeholderStatus(for link: MarkdownLinkEvent) -> String { "图片" }
     func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize? { nil }
+    func appearance(for link: MarkdownLinkEvent, visible: Bool) -> MarkdownObjectAppearance? { nil }
+    func presentation(for region: MarkdownRegion) -> MarkdownRegionPresentation? { nil }
 }
 
 /// What the engine asks an `EmbeddedImageProvider` for.

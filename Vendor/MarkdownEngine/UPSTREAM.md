@@ -15,3 +15,16 @@
 - In the standard workbench, use the text view as the native clip document, preserve source anchors through scrollbar reflow, and coalesce resize and scroll notifications. Long-document markup and local raster decoding prioritize the viewport. Raster cache eviction does not change image geometry.
 - Use native AppKit UI for source-safe file drop, image/link activation, Markdown formatting shortcuts, and code labels/copy. Shared async decoding and vault ownership remain in Intent Studio.
 - Port upstream AppKit test harnesses to Swift 6 without removing their assertions; group them with the original app checks and V4 native acceptance tests.
+
+
+## V4.1 local integration changes
+
+The upstream revision and license are unchanged. Intent Studio adds an opt-in
+standard-Markdown host seam for independent TextKit 2 object selection, hit
+testing based on actual draw geometry, native menus and a transient toolbar,
+explicit per-reference source presentation, scoped resize, and atomic source
+transactions (including cross-pane undo). The standard rendering pass can ask
+a host for media/card or rich-block presentation without knowing any project or
+vault type. No VaultStore, network fetch, application identity, or private
+document syntax is added to the engine. Intent Studio own data, clipboard
+ticketing, and preview policy remain in StudioCore/StudioUI.

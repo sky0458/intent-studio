@@ -546,6 +546,9 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
                 }
                 return
             }
+            if isNodeSwitch || configuration.rawSourceMode != textView.configuration.rawSourceMode {
+                textView.clearObjectInteraction()
+            }
             if isNodeSwitch {
                 context.coordinator.lastHostEdit = nil
                 context.coordinator.lastHostSelection = nil

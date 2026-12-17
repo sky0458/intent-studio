@@ -641,6 +641,13 @@ enum MarkdownASTStyler {
         }
 
         /// Active (syntax revealed) when the caret is inside the range or at its end (minus a newline).
+        func isLinkActive(_ range: NSRange) -> Bool {
+            if config.interactiveObjects {
+                return config.interactiveSourceOffset.map { NSLocationInRange($0, range) } ?? false
+            }
+            return isActive(range)
+        }
+
         func isActive(_ range: NSRange) -> Bool {
             if NSLocationInRange(caret, range) { return true }
             guard range.length > 0, caret == NSMaxRange(range) else { return false }
@@ -926,7 +933,7 @@ enum MarkdownASTStyler {
         attrs.append((range, [.spellingState: 0]))
         var urlString = ctx.ns.substring(with: urlRange)
         if !urlString.contains("://") { urlString = "https://\(urlString)" }
-        let isActive = ctx.isActive(range)
+        let isActive = ctx.isLinkActive(range)
         if let url = URL(string: urlString) {
             if isActive {
                 attrs.append((textRange, [
@@ -1003,7 +1010,7 @@ enum MarkdownASTStyler {
                 if !active { shrink(node.markers, ctx: ctx, into: &attrs) }
                 shrinkInlineMarkers(node.children, ctx: ctx, forceReveal: active, into: &attrs)
             case .link(let range, _, _, let markers, let children):
-                let active = forceReveal || ctx.isActive(range)
+                let active = ctx.config.interactiveObjects ? ctx.isLinkActive(range) : forceReveal || ctx.isActive(range)
                 if !active {
                     shrink(markers, ctx: ctx, into: &attrs)
                     if markers.count >= 4 {   // also hide the "(url)" run

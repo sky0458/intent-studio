@@ -7,6 +7,9 @@ import StudioCore
 public enum VaultCommand {
     public static func run(_ args: [String]) async throws -> Bool {
         switch args.first {
+        case "--v41-native-diagnostics":
+            guard args.count == 2 else { throw VaultError.invalid("--v41-native-diagnostics <不存在的目录>") }
+            try await NativeAttachmentDiagnostics.run(in: URL(filePath: args[1], directoryHint: .isDirectory))
         case "--v4-native-diagnostics":
             guard args.count == 2 || args.count == 3,
                   let seconds = args.count == 3 ? Double(args[2]) : 60 else {

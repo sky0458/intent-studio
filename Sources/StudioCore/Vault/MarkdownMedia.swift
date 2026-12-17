@@ -17,6 +17,7 @@ public struct MarkdownReference: Hashable, Sendable {
 public struct MarkdownAsset: Sendable {
     public let attachment: VaultAttachment
     public let thumbnail: CGImage?
+    public let sourceSize: CGSize?
 }
 
 /// The preview accepts exactly the relative links written by the app, plus equivalent plain UTF-8 names.
@@ -36,15 +37,15 @@ public enum VaultMarkdownPath {
 }
 
 extension VaultStore {
-    public func markdownAsset(_ reference: MarkdownReference, demand: VaultDemand) throws -> MarkdownAsset {
+    public func markdownAsset(_ reference: MarkdownReference, demand: VaultDemand, isCancelled: () -> Bool = { false }) throws -> MarkdownAsset {
         // Reject external schemes or oversized/ambiguous path components before touching disk.
         let path = try VaultMarkdownPath.components(reference.href)
         let source = try openMarkdownAttachment(path, demand: demand)
         defer { try? source.file.close() }
         let thumbnail = reference.image && source.asset.group == .images
-            ? try ThumbnailCache.shared.decode(source.file)
+            ? try ThumbnailCache.shared.decode(source.file, isCancelled: isCancelled)
             : nil
-        return MarkdownAsset(attachment: source.asset, thumbnail: thumbnail)
+        return MarkdownAsset(attachment: source.asset, thumbnail: thumbnail?.image, sourceSize: thumbnail?.originalSize)
     }
 
     /// Full-image viewing has a separate, non-caching budget from editor thumbnails.
@@ -52,7 +53,7 @@ extension VaultStore {
         let source = try openMarkdownAttachment(VaultMarkdownPath.components(reference.href), demand: demand)
         defer { try? source.file.close() }
         let pixels = source.asset.group == .images ? try ThumbnailCache.shared.decode(source.file, maximumSide: 3072, cached: false) : nil
-        return MarkdownAsset(attachment: source.asset, thumbnail: pixels)
+        return MarkdownAsset(attachment: source.asset, thumbnail: pixels?.image, sourceSize: pixels?.originalSize)
     }
 
     public func revealMarkdownAsset(_ reference: MarkdownReference, demand: VaultDemand) throws -> URL {
@@ -62,7 +63,7 @@ extension VaultStore {
         return path.reduce(root.appending(path: demand.project, directoryHint: .isDirectory)) { $0.appending(path: $1) }
     }
 
-    private func openMarkdownAttachment(_ path: [String], demand: VaultDemand) throws -> (asset: VaultAttachment, file: FileHandle) {
+    func openMarkdownAttachment(_ path: [String], demand: VaultDemand) throws -> (asset: VaultAttachment, file: FileHandle) {
         guard path.count >= 3, let group = VaultAttachmentGroup(rawValue: path[path.count - 2]),
               let name = path.last else { throw VaultError.unsupported("附件分类不正确") }
         let relative = Array(path.dropLast(2))
@@ -80,24 +81,27 @@ extension VaultStore {
 
 /// Cache is only a view optimization. Every hit still starts from a current, no-follow file descriptor.
 private final class ThumbnailCache: @unchecked Sendable {
-    private final class Pixels {
-        let value: CGImage
-        init(_ value: CGImage) { self.value = value }
+    final class Pixels {
+        let image: CGImage
+        let originalSize: CGSize
+        init(_ image: CGImage, originalSize: CGSize) { self.image = image; self.originalSize = originalSize }
     }
     static let shared = ThumbnailCache()
     private let values = NSCache<NSString, Pixels>()
 
     init() { values.totalCostLimit = 24 * 1024 * 1024; values.countLimit = 80 }
 
-    func decode(_ file: FileHandle, maximumSide: Int = 1024, cached: Bool = true) throws -> CGImage? {
+    func decode(_ file: FileHandle, maximumSide: Int = 1024, cached: Bool = true, isCancelled: () -> Bool = { false }) throws -> Pixels? {
+        if isCancelled() { throw CancellationError() }
         var info = stat()
         let limit = 64 * 1024 * 1024
         guard fstat(file.fileDescriptor, &info) == 0, info.st_size > 0, info.st_size <= limit else { return nil }
         let key = "\(info.st_dev):\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_size)" as NSString
-        if cached, let pixels = values.object(forKey: key)?.value { return pixels }
+        if cached, let pixels = values.object(forKey: key) { return pixels }
         var bytes = Data()
         while let next = try file.read(upToCount: 1_048_576), !next.isEmpty {
             try Task.checkCancellation()
+            if isCancelled() { throw CancellationError() }
             guard bytes.count + next.count <= limit else { return nil }
             bytes.append(next)
         }
@@ -105,18 +109,21 @@ private final class ThumbnailCache: @unchecked Sendable {
         let metadata = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(bytes as CFData, metadata),
               let ident = CGImageSourceGetType(source) as String?,
-              ["public.png", "public.jpeg", "com.compuserve.gif", "public.tiff", "com.microsoft.bmp",
-               "public.heic", "public.heif", "public.avif", "org.webmproject.webp", "com.google.webp"].contains(ident),
+              VaultStore.copyableImageTypes.contains(ident),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, metadata) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, width <= 24_000, height <= 24_000, width * height <= 80_000_000 else {
             return nil
         }
         try Task.checkCancellation()
+        if isCancelled() { throw CancellationError() }
         let options = [kCGImageSourceThumbnailMaxPixelSize: maximumSide, kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
-        if cached { values.setObject(Pixels(thumbnail), forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height) }
-        return thumbnail
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let originalSize = (5...8).contains(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+        let result = Pixels(thumbnail, originalSize: originalSize)
+        if cached { values.setObject(result, forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height) }
+        return result
     }
 }

@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main, feat/v4-native-markdown]
+    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments]
   pull_request:
   workflow_dispatch:
 
@@ -64,6 +64,15 @@ jobs:
           assert all(w > 0 and h > 0 and abs(w / h - (16 / 9)) < 0.02
                      for w, h in (s["pixels"] for s in samples))
           print("PASS: 20 local images per pass, both passes reached the actual clip and rasterized the fixture colors")
+          PY
+      - name: Verify V4.1 native object selection and original image clipboard
+        run: |
+          "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" --v41-native-diagnostics "$RUNNER_TEMP/v41-native"
+          python3 - "$RUNNER_TEMP/v41-native/v41-native.json" <<'PY'
+          import json, sys
+          case = json.load(open(sys.argv[1]))
+          assert case["selectionCount"] == 2 and case["fullPixels"] == [1200, 680], case
+          assert all(case[k] for k in ("originalBytes", "oneOriginal", "readingMIMEClipboard", "persistedSize", "historyUnchanged", "pairedUndo")), case
           PY
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'

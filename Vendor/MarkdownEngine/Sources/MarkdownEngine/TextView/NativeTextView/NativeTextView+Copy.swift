@@ -18,6 +18,7 @@ import AppKit
 extension NativeTextView {
     override func cut(_ sender: Any?) {
         guard configuration.standardMarkdownOnly else { super.cut(sender); return }
+        if routeObjectCommand(.cut, to: .general) { return }
         let range = selectedRange()
         guard isEditable, !hasMarkedText(), range.length > 0 else { return }
         copy(sender)
@@ -25,6 +26,7 @@ extension NativeTextView {
     }
 
     override func copy(_ sender: Any?) {
+        if routeObjectCommand(.copy, to: .general) { return }
         let sel = selectedRange()
         guard sel.length > 0 else {
             super.copy(sender)
@@ -32,8 +34,20 @@ extension NativeTextView {
         }
         let raw = (string as NSString).substring(with: sel)
         if configuration.standardMarkdownOnly {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(raw, forType: .string)
+            let board = NSPasteboard.general
+            board.clearContents()
+            board.setString(raw, forType: .string)
+            if configuration.interactiveObjects, !configuration.rawSourceMode, objects.source == nil,
+               raw.utf16.count <= 64_000, !objectReferences(in: sel).isEmpty,
+               let rich = try? AttributedString(markdown: raw,
+                   options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+                // Native attributed text only, never the HTML importer or a URL fetch.
+                let ns = NSAttributedString(rich)
+                if let rtf = try? ns.data(from: NSRange(location: 0, length: ns.length),
+                                          documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) {
+                    board.setData(rtf, forType: .rtf)
+                }
+            }
             return
         }
         MarkdownPasteboardWriter.write(markdown: raw, storageMarkdown: storageMarkdown(in: sel),

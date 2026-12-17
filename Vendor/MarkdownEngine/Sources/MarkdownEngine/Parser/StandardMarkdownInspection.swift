@@ -7,10 +7,13 @@ public struct StandardMarkdownInspection: Sendable {
     }
     public let blocks: [BlockKind]
     public let links: [MarkdownLinkEvent]
+    public let regions: [MarkdownRegion]
 
     public init(_ source: String) {
         let text = source as NSString
-        blocks = BlockParser.parse(source, registry: .standard).compactMap { block in
+        let document = BlockParser.parse(source, registry: .standard)
+        regions = MarkdownRegion.regions(in: text, blocks: document)
+        blocks = document.compactMap { block in
             switch block.kind {
             case .blank: nil
             case .heading:

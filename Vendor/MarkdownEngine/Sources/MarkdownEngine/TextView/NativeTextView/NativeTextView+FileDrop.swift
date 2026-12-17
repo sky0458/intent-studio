@@ -104,6 +104,10 @@ extension NativeTextView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         stopTrackingDrag()
+        if configuration.interactiveObjects, isEditable, !hasMarkedText(), let handler = standardHost?.dropObject {
+            let target = fileDropTarget(at: convert(sender.draggingLocation, from: nil)).index
+            if target >= 0, target <= (textStorage?.length ?? 0), handler(sender, NSRange(location: target, length: 0)) { return true }
+        }
         if configuration.standardMarkdownOnly, let drop = standardHost?.drop,
            let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
                    options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty, urls.allSatisfy(\.isFileURL) {

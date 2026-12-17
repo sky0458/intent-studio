@@ -92,7 +92,8 @@ extension VaultStore {
     }
 
     public func paste(_ items: [VaultImport], at selection: NSRange, into demand: VaultDemand,
-                      document: VaultDocument = .requirement, expecting previous: VaultText) throws -> VaultPaste {
+                      document: VaultDocument = .requirement, expecting previous: VaultText,
+                      replacingReference: Bool = false) throws -> VaultPaste {
         guard !items.isEmpty else { throw VaultError.unsupported("没有可粘贴的图片或文件") }
         return try atRoot(writing: true) { root in
             let project = try Self.projectFolder(demand.project, in: root)
@@ -135,7 +136,8 @@ extension VaultStore {
                     if inserted.insert(reference.id).inserted { result.append(reference) }
                 }
 
-                return try Self.insertLinks(result, at: selection, to: document, folder: room, actual: actual)
+                return try Self.insertLinks(result, at: selection, to: document, folder: room, actual: actual,
+                                            replacingReference: replacingReference)
             } catch {
                 for item in created.reversed() where (try? Self.hash(item.name, in: item.dir)) == item.hash {
                     item.dir.unlink(item.name)
@@ -146,12 +148,12 @@ extension VaultStore {
     }
 
     private static func insertLinks(_ assets: [VaultAttachment], at selection: NSRange, to part: VaultDocument,
-                                    folder: VaultDirectory, actual: VaultText) throws -> VaultPaste {
+                                    folder: VaultDirectory, actual: VaultText, replacingReference: Bool = false) throws -> VaultPaste {
         let original = actual.value
         guard let range = Range(selection, in: original) else {
             throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
         }
-        let fresh = assets.filter { !original.contains($0.markdown) }
+        let fresh = replacingReference ? assets : assets.filter { !original.contains($0.markdown) }
         guard !fresh.isEmpty else {
             return VaultPaste(body: actual, assets: assets, insertedLinks: 0, caret: NSMaxRange(selection), editRange: selection, insertion: "")
         }
@@ -159,7 +161,8 @@ extension VaultStore {
         let suffix = String(original[range.upperBound...])
         let before = prefix.isEmpty || prefix.hasSuffix("\n") ? "" : "\n"
         let after = suffix.hasPrefix("\n") ? "" : "\n"
-        let insertion = before + fresh.map(\.markdown).joined(separator: "\n") + after
+        let insertion = replacingReference ? fresh.map(\.markdown).joined(separator: " ") :
+            before + fresh.map(\.markdown).joined(separator: "\n") + after
         let result = try save(prefix + insertion + suffix, to: part, folder: folder, expecting: actual)
         return VaultPaste(body: result, assets: assets, insertedLinks: fresh.count, caret: prefix.utf16.count + insertion.utf16.count,
                           editRange: selection, insertion: insertion)

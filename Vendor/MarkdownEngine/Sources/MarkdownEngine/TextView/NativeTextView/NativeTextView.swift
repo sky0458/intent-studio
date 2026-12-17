@@ -41,6 +41,39 @@ final class NativeTextView: NSTextView {
     var linkClickDidNavigate = false
 
     var standardHost: MarkdownEditorHost?
+    let objects = MarkdownObjectState()
+
+    override func keyDown(with event: NSEvent) {
+        if objectInteractionAvailable, event.charactersIgnoringModifiers == " ",
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           routeObjectCommand(.preview, to: .general) { return }
+        if objectInteractionAvailable, !objects.selected.isEmpty,
+           let characters = event.characters, characters.unicodeScalars.contains(where: { !CharacterSet.controlCharacters.contains($0) }),
+           event.modifierFlags.intersection([.command, .control]).isEmpty {
+            if let end = objects.selected.last.map({ NSMaxRange($0.range) }) { setSelectedRange(NSRange(location: end, length: 0)) }
+            setObjectSelection([]); clearObjectToolbar()
+        }
+        super.keyDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let from = objects.press else { super.mouseDragged(with: event); return }
+        let point = event.locationInWindow
+        if hypot(point.x - from.x, point.y - from.y) > 4 {
+            objects.press = nil
+            _ = standardHost?.objects?.drag?(objects.selected, event, self)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if objects.press != nil { objects.press = nil; return }
+        super.mouseUp(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        scheduleObjectHide()
+        super.mouseExited(with: event)
+    }
     var compositionIsChanging = false
     var deferredAppearanceRefresh = false
     var pendingHostedPresentation: (source: Bool, editable: Bool)?
