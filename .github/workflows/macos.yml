@@ -43,12 +43,17 @@ jobs:
 
       - name: Reopen, move and render a vault made by the packaged application
         run: ./Scripts/smoke.sh "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
-      - name: Prove all 20 PNG and JPEG sources enter the real TextKit 2 viewport
+      - name: Prove native outline opening, end-of-note resize, and 20 PNG/JPEG paint results
+        env:
+          INTENT_V4_WORKSPACE_FIRST: "1"
+          INTENT_V4_SPLIT_BOTTOM: "1"
         run: |
           "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" --v4-native-diagnostics "$RUNNER_TEMP/v4-native" 3
           python3 - "$RUNNER_TEMP/v4-native/native-v4-measurements.json" <<'PY'
           import json, sys
           report = json.load(open(sys.argv[1]))
+          assert report["workspaceWasLaidOutBeforeFirstDemand"], report
+          assert len(report["splitStartSourceOffsets"]) == 2 and min(report["splitStartSourceOffsets"]) > 18_000, report["splitStartSourceOffsets"]
           assert report["inputMismatches"] == 0, report["inputMismatches"]
           assert report["splitMismatches"] == 0, report["splitMismatches"]
           samples = report["imageMS"]

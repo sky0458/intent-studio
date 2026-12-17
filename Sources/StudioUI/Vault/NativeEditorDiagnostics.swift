@@ -26,6 +26,7 @@ import SwiftUI
         let ram = ProcessInfo.processInfo.physicalMemory
         let cores = ProcessInfo.processInfo.processorCount
         let seconds: Double
+        let workspaceWasLaidOutBeforeFirstDemand: Bool
         var mounted100kMS: Double?
         var cold100kPhases: [String: Double] = [:]
         var inputToBinding100kMS: Double?
@@ -87,16 +88,35 @@ import SwiftUI
             host.layoutSubtreeIfNeeded()
         }
 
-        var report = Report(seconds: seconds)
+        let fromWorkspace = ProcessInfo.processInfo.environment["INTENT_V4_WORKSPACE_FIRST"] == "1"
+        if fromWorkspace {
+            // A click on the outline is only possible once the window has
+            // painted its workspace. Target text and editors stay unmounted.
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(35))
+            host.layoutSubtreeIfNeeded()
+            guard model.demand == nil, (try? editor(.requirement, in: host)) == nil else {
+                throw VaultError.damaged("项目树基准必须在未挂载任何需求编辑器时开始")
+            }
+        }
+        var report = Report(seconds: seconds, workspaceWasLaidOutBeforeFirstDemand: fromWorkspace)
         let start = ticks()
         let cpuStart = cpuTicks()
         try model.select(cold)
         report.cold100kPhases["vaultSelect"] = elapsed(start)
         let mount = ticks()
-        host.rootView = VaultWindow(session: model)
+        if !fromWorkspace { host.rootView = VaultWindow(session: model) }
         report.cold100kPhases["rootUpdate"] = elapsed(mount)
         let layout = ticks()
         host.layoutSubtreeIfNeeded()
+        if fromWorkspace {
+            // The outline click changes only the observable session in the
+            // real app. Wait for that live reconciliation, not a root swap.
+            for _ in 0..<100 where (try? editor(.requirement, in: host)) == nil {
+                try await Task.sleep(for: .milliseconds(5))
+                host.layoutSubtreeIfNeeded()
+            }
+        }
         report.cold100kPhases["hostLayout"] = elapsed(layout)
         let focus = ticks()
         let first = try editor(.requirement, in: host)

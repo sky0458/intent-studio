@@ -44,6 +44,8 @@ INTENT_STUDIO_BUILD_SHA="$(git rev-parse HEAD)" \
   --v4-native-diagnostics "$root" 60
 ~~~
 
+Run the default profile for first-demand opening **including first window layout**. Run again in a new process with `INTENT_V4_WORKSPACE_FIRST=1` for a document opened for the first time from an already-laid-out outline. The second path drives the same selection as the outline and waits for the live SwiftUI update without replacing the host. No editor or input document is mounted before either timer. These are separate results, not replacements.
+
 Set `INTENT_V4_SPLIT_BOTTOM=1` on that command to prove the same split path after physically scrolling both native clip views to the ends of their 20k documents. The report includes the source offsets at which toggling began.
 
 The report preserves the clip offsets, source visibility, and native drawing color for 20 PNG/JPEG files on each pass; timings distinguish cold vault selection, native mounting (including initial window layout), committed input in the model, and the subsequent host layout. Split samples check the two mounted editors' settled geometry; RSS samples record resident memory, not private footprint. The native image renderer is rasterized offscreen inside the actual clip, not merely inspected for a cached bitmap. CI uses a 3-second functional run without treating its virtual host latency or lack of physical IME as performance acceptance.
@@ -51,6 +53,24 @@ The report preserves the clip offsets, source visibility, and native drawing col
 The uploaded public artifact remains a main-branch release operation. Branch Actions may run build/test/sign/package validation without publishing an artifact.
 
 ## Fixed physical acceptance protocol
+
+### Isolate the evidence from real work
+
+Use a distinct macOS test account for GUI checks, especially install/replace tests. Stage the signed bundle in a private scratch directory. The existing `--vault` flag points the real GUI at one explicit folder without reading or saving the normal vault preference. Use it for synthetic interaction tests only; it is **not** proof of retained authorization when upgrading.
+
+~~~sh
+scratch="$(mktemp -d)"
+app="/path/to/staged/Intent Studio.app"
+"$app/Contents/MacOS/IntentStudio" --vault-example "$scratch/acceptance-vault"
+open -n "$app" --args --vault "$scratch/acceptance-vault"
+~~~
+
+- **Real IME:** In the staged GUI, edit only the generated note. Use the system Pinyin input source, choose and cancel candidates in both panes, and confirm original source bytes and undo afterward. Programmatic AppKit marked-text tests are useful but are not this check.
+- **Four-hour stability:** In the test account run one staged app process against a larger disposable vault; repeat typing, both split directions, switching requirements, scrolling and opening/closing large images. Sample that process's resident memory approximately once a minute and record interruptions and peak/stable RSS. Merely passing the diagnostic's 60-second test or letting its typing loop run four hours does not cover this workload.
+- **Minimum system:** Use an authorized Apple Silicon Mac/VM actually running macOS 14. Compile/link metadata and a GitHub macOS 26 runner are not substitutes for launching the app there. Do not update/downgrade a user's normal Mac for this check.
+- **Cover installation:** In the separate test account, first select a disposable vault from the old 0.3.2 GUI with its normal preferences. Quit, replace only the staged bundle at the same path, reopen normally and verify the saved vault can open and save with the same identifier. Document any access prompt. A standalone read/render of old vault files proves data continuity, not this operating-system upgrade path.
+
+### Run the checks
 
 1. Record device/OS and build SHA (reference: M1/16 GiB/macOS 14, plus current macOS). Begin in an isolated synthetic vault, copy source bytes for both working files and a Prompt version.
 2. Run AC-01 through AC-15 in both split directions and light/dark, using actual Pinyin input and control over the clipboard. Document failure or missing evidence rather than assuming a pass.
