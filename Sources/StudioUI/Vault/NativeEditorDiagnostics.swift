@@ -12,6 +12,11 @@ import SwiftUI
         let pass: Int
         let milliseconds: Double
         let pixels: [Int]
+        let paintedRGBA: [UInt8]
+        let clipBefore: CGFloat
+        let clipAfter: CGFloat
+        let actualSourceWasVisible: Bool
+        let viewportEntryMS: Double?
     }
 
     private struct Report: Encodable {
@@ -21,10 +26,13 @@ import SwiftUI
         let ram = ProcessInfo.processInfo.physicalMemory
         let cores = ProcessInfo.processInfo.processorCount
         let seconds: Double
+        var mounted100kMS: Double?
+        var inputToBinding100kMS: Double?
         var open100kMS: Double?
         var inputMS: [Double] = []
         var caretMS: [Double] = []
         var splitMS: [Double] = []
+        var splitMismatches = 0
         var inputMismatches = 0
         var imageMS: [Sample] = []
         var rss: [UInt64] = []
@@ -81,10 +89,13 @@ import SwiftUI
         let start = ticks()
         try show(cold)
         let first = try editor(.requirement, in: host)
+        window.makeFirstResponder(first)
+        report.mounted100kMS = elapsed(start)
         first.insertText("测", replacementRange: NSRange(location: 0, length: 0))
+        report.inputToBinding100kMS = elapsed(start)
+        guard model.buffer(.requirement).text.utf16.count == 100_001 else { throw VaultError.damaged("冷打开后输入未反映在工作稿") }
         host.layoutSubtreeIfNeeded()
         report.open100kMS = elapsed(start)
-        guard model.buffer(.requirement).text.utf16.count == 100_001 else { throw VaultError.damaged("冷打开后输入未反映在工作稿") }
 
         try show(work)
         let editors: [(VaultDocument, NSTextView)] = [
@@ -115,35 +126,117 @@ import SwiftUI
             if rounds % 60 == 0 { report.rss.append(resident()) }
             try await Task.sleep(for: .milliseconds(37))
         }
+        let trace = ProcessInfo.processInfo.environment["INTENT_V4_TRACE_PHASES"] == "1"
         for index in 0..<50 {
+            if trace { print("V4SPLIT BEGIN \(index)") }
             let splitStart = ticks()
-            model.direction(index % 2 == 0 ? .sideBySide : .stacked)
-            host.rootView = VaultWindow(session: model)
-            host.layoutSubtreeIfNeeded()
+            let wanted: EditorDirection = index % 2 == 0 ? .sideBySide : .stacked
+            model.direction(wanted)  // Exactly the binding used by the split picker.
+            var settled = false
+            for _ in 0..<70 {
+                host.layoutSubtreeIfNeeded()
+                if let left = editors[0].1.enclosingScrollView, let right = editors[1].1.enclosingScrollView {
+                    let a = left.convert(left.bounds, to: host), b = right.convert(right.bounds, to: host)
+                    let correct = wanted == .sideBySide ? abs(a.minX - b.minX) > 90 : abs(a.minY - b.minY) > 90
+                    if correct, !editors.contains(where: { MarkdownEditorAccess.hasPendingNativeLayout($0.1) }) {
+                        settled = true; break
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(12))
+            }
             report.splitMS.append(elapsed(splitStart))
-            try await Task.sleep(for: .milliseconds(16))
+            if trace { print("V4SPLIT END \(index) \(elapsed(splitStart))") }
+            if !settled { report.splitMismatches += 1 }
         }
 
         try show(gallery)
         let scroll = try editor(.requirement, in: host)
         let positions = StandardMarkdownInspection(scroll.string).links.filter(\.image)
         window.makeFirstResponder(try editor(.prompt, in: host))
+        guard let scroller = scroll.enclosingScrollView, scroller.contentView.bounds.height > 0 else {
+            throw VaultError.damaged("原生滚动区没有有效范围")
+        }
+        let clip = scroller.contentView
         for pass in 1...2 {
-            for link in positions {
-                let imageStart = ticks()
-                scroll.scrollRangeToVisible(NSRange(location: link.range.location, length: 0))
-                var dimensions: [Int] = []
-                for _ in 0..<84 {
-                    host.layoutSubtreeIfNeeded()
-                    if let image = MarkdownEditorAccess.visibleImage(in: scroll, at: link.range.location) {
+            let sweep = ticks()
+            var seen: [String: (start: UInt64, y: CGFloat)] = [:]
+            var firstInk: [String: UInt64] = [:]
+            var records: [String: Sample] = [:]
+            func currentViewport() -> NSRange? {
+                let visible = MarkdownEditorAccess.visibleSourceRange(in: scroll)
+                let now = ticks()
+                let origin = clip.bounds.minY
+                if let visible {
+                    for link in positions where records[link.href] == nil && NSIntersectionRange(visible, link.range).length > 0 {
+                        if seen[link.href] == nil { seen[link.href] = (now, origin) }
+                        if firstInk[link.href] == nil, MarkdownEditorAccess.localImageIntersectsViewport(in: scroll, source: link.range) {
+                            firstInk[link.href] = now
+                        }
+                        guard let ink = firstInk[link.href], let input = seen[link.href],
+                              let image = MarkdownEditorAccess.visibleImage(in: scroll, at: link.range.location),
+                              let drawn = MarkdownEditorAccess.visibleLocalImagePixel(in: scroll, source: link.range),
+                              drawn[3] >= 220, abs(Int(drawn[0]) - Int(drawn[2])) >= 25 else { continue }
+                        // Fixtures are saturated blue/orange. A placeholder
+                        // surface paints gray, even when its frame intersects.
                         var frame = NSRect(origin: .zero, size: image.size)
                         if let pixels = image.cgImage(forProposedRect: &frame, context: nil, hints: nil) {
-                            dimensions = [pixels.width, pixels.height]; break
+                            records[link.href] = Sample(file: link.label, pass: pass, milliseconds: elapsed(ink),
+                                pixels: [pixels.width, pixels.height], paintedRGBA: drawn, clipBefore: input.y,
+                                clipAfter: origin, actualSourceWasVisible: true, viewportEntryMS: Double(ink - sweep) / 1_000_000)
                         }
                     }
-                    try await Task.sleep(for: .milliseconds(17))
                 }
-                report.imageMS.append(Sample(file: link.label, pass: pass, milliseconds: elapsed(imageStart), pixels: dimensions))
+                return visible
+            }
+            clip.scroll(to: NSPoint(x: 0, y: 0))
+            scroller.reflectScrolledClipView(clip)
+            _ = currentViewport()
+            var endHits = 0
+            for _ in 0..<360 {
+                try await Task.sleep(for: .milliseconds(25))
+                host.layoutSubtreeIfNeeded()
+                let presentY = clip.bounds.minY
+                guard let visible = currentViewport() else { continue }
+                if records.count == positions.count { break }
+                if positions.contains(where: {
+                    guard records[$0.href] == nil, let input = seen[$0.href] else { return false }
+                    return elapsed(input.start) < 350 && NSIntersectionRange(visible, $0.range).length > 0
+                }) {
+                    continue // Give a newly visible image time on the bounded decode queue.
+                }
+                var target = clip.bounds
+                target.origin.y += max(12, target.height * 0.46)
+                clip.scroll(to: clip.constrainBoundsRect(target).origin)
+                scroller.reflectScrolledClipView(clip)
+                _ = currentViewport()
+                if abs(clip.bounds.minY - presentY) < 0.5 {
+                    endHits += 1
+                    if endHits >= 4 { break }
+                } else { endHits = 0 }
+            }
+            // A sweep can straddle a real block resize while an image arrives.
+            // Confirm any unvisited range with TextKit's native source reveal;
+            // do not request it or count a hit until its actual clip includes it.
+            for link in positions where records[link.href] == nil {
+                scroll.scrollRangeToVisible(NSRange(location: link.range.location, length: 0))
+                _ = currentViewport()
+                for _ in 0..<35 {
+                    try await Task.sleep(for: .milliseconds(25))
+                    host.layoutSubtreeIfNeeded()
+                    _ = currentViewport()
+                    if records[link.href] != nil { break }
+                }
+            }
+            for link in positions {
+                if let observed = records[link.href] { report.imageMS.append(observed) }
+                else {
+                    let entry = seen[link.href]
+                    report.imageMS.append(Sample(file: link.label, pass: pass,
+                        milliseconds: firstInk[link.href].map(elapsed) ?? elapsed(sweep), pixels: [], paintedRGBA: [],
+                        clipBefore: entry?.y ?? 0, clipAfter: clip.bounds.minY,
+                        actualSourceWasVisible: entry != nil,
+                        viewportEntryMS: firstInk[link.href].map { Double($0 - sweep) / 1_000_000 }))
+                }
             }
             report.rss.append(resident())
         }

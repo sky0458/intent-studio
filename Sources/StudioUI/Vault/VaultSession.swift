@@ -30,7 +30,6 @@ struct EditorBuffer {
     var caret = NSRange(location: 0, length: 0)
     var caretRequest = 0
     var hasCaret = false
-    var renderRevision = 0
     var nativeEdit: MarkdownSourceEdit?
 }
 
@@ -41,7 +40,8 @@ public final class VaultSession {
     private(set) var projectID: String?
     private(set) var demand: VaultDemand?
     private(set) var selectionID = UUID()
-    private var documents: [VaultDocument: EditorBuffer] = [:]
+    private var requirementBuffer: EditorBuffer?
+    private var promptBuffer: EditorBuffer?
     private(set) var focused: VaultDocument = .requirement
     private var modes: [VaultDocument: VaultEditorMode] = [:]
     private(set) var layout = VaultLayoutPreferences()
@@ -59,6 +59,9 @@ public final class VaultSession {
     var dockOpen = true
     var attachmentSettings = false
 
+    // Native selection moves are not a source change. Publishing them here
+    // would invalidate both SwiftUI representables during the same AppKit edit.
+    @ObservationIgnored private var nativeSelections: [VaultDocument: NSRange] = [:]
     @ObservationIgnored private var saveTasks: [VaultDocument: Task<Void, Never>] = [:]
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private let defaults: UserDefaults?
@@ -86,13 +89,28 @@ public final class VaultSession {
     }
 
     var project: VaultProject? { tree.first { $0.id == projectID }?.project }
-    var dirty: Bool { documents.values.contains { $0.dirty } }
+    var dirty: Bool { requirementBuffer?.dirty == true || promptBuffer?.dirty == true }
     var failureBuffer: VaultDocument? {
         if let errorDocument, buffer(errorDocument).dirty { return errorDocument }
         return VaultDocument.allCases.first { buffer($0).dirty }
     }
     var materialsInSelectedGroup: [VaultAttachment] { selectedGroup.map { group in assets.filter { $0.group == group } } ?? assets }
-    func buffer(_ document: VaultDocument) -> EditorBuffer { documents[document] ?? EditorBuffer() }
+    private func storedBuffer(_ part: VaultDocument) -> EditorBuffer? {
+        part == .requirement ? requirementBuffer : promptBuffer
+    }
+
+    private func storeBuffer(_ buffer: EditorBuffer, in part: VaultDocument) {
+        if part == .requirement { requirementBuffer = buffer } else { promptBuffer = buffer }
+    }
+
+    func buffer(_ document: VaultDocument) -> EditorBuffer {
+        var result = storedBuffer(document) ?? EditorBuffer()
+        if let native = nativeSelections[document] {
+            result.caret = native
+            result.hasCaret = true
+        }
+        return result
+    }
 
     func perform(_ body: () throws -> Void) {
         errorDocument = nil
@@ -222,12 +240,11 @@ public final class VaultSession {
 
     func edit(_ value: String, in part: VaultDocument) {
         guard demand != nil, importing != part,
-              var current = documents[part], !current.text.utf8.elementsEqual(value.utf8) else { return }
+              var current = storedBuffer(part), !current.text.utf8.elementsEqual(value.utf8) else { return }
         current.text = value
-        current.renderRevision += 1
         current.nativeEdit = nil
         current.dirty = true
-        documents[part] = current
+        storeBuffer(current, in: part)
         saveTasks[part]?.cancel()
         saveTasks[part] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(360))
@@ -237,15 +254,16 @@ public final class VaultSession {
     }
 
     func setCaret(_ value: NSRange, in part: VaultDocument) {
-        guard var current = documents[part], !current.hasCaret || current.caret != value else { return }
-        current.hasCaret = true
-        current.caret = value
-        documents[part] = current
+        guard storedBuffer(part) != nil, nativeSelections[part] != value else { return }
+        nativeSelections[part] = value
     }
 
     func requestCaret(_ range: NSRange, in part: VaultDocument) {
+        guard var current = storedBuffer(part) else { return }
         setCaret(range, in: part)
-        documents[part]?.caretRequest += 1
+        current.caret = range
+        current.caretRequest += 1
+        storeBuffer(current, in: part)
     }
 
     func attachmentInsertion(in part: VaultDocument) -> NSRange {
@@ -274,11 +292,11 @@ public final class VaultSession {
 
     func flush(_ part: VaultDocument) throws {
         saveTasks.removeValue(forKey: part)?.cancel()
-        guard let store, let demand, var current = documents[part], current.dirty, let shown = current.baseline else { return }
+        guard let store, let demand, var current = storedBuffer(part), current.dirty, let shown = current.baseline else { return }
         do {
             current.baseline = try store.save(current.text, to: part, of: demand, expecting: shown)
             current.dirty = false
-            documents[part] = current
+            storeBuffer(current, in: part)
         } catch {
             errorDocument = part
             throw error
@@ -305,16 +323,16 @@ public final class VaultSession {
 
     private func apply(_ data: VaultText, to part: VaultDocument, selection: NSRange = NSRange(location: 0, length: 0)) {
         saveTasks.removeValue(forKey: part)?.cancel()
-        var current = buffer(part)
+        var current = storedBuffer(part) ?? EditorBuffer()
         current.baseline = data
         current.nativeEdit = nil
-        if !current.text.utf8.elementsEqual(data.value.utf8) { current.renderRevision += 1 }
         current.text = data.value
         current.dirty = false
         let location = max(0, min(selection.location, data.value.utf16.count))
         current.caret = NSRange(location: location, length: max(0, min(selection.length, data.value.utf16.count - location)))
+        if nativeSelections[part] != nil { nativeSelections[part] = current.caret }
         current.caretRequest += 1
-        documents[part] = current
+        storeBuffer(current, in: part)
     }
 
     private func unselect(project: String?) {
@@ -322,7 +340,9 @@ public final class VaultSession {
         saveTasks.removeAll()
         projectID = project
         demand = nil
-        documents.removeAll()
+        requirementBuffer = nil
+        promptBuffer = nil
+        nativeSelections.removeAll()
         focused = .requirement
         selectionID = UUID()
         versionRows = []
@@ -412,9 +432,11 @@ public final class VaultSession {
     private func applyAttachment(_ result: VaultPaste, previous: VaultText, to part: VaultDocument) {
         guard result.insertedLinks > 0 else { return }
         apply(result.body, to: part, selection: NSRange(location: result.caret, length: 0))
-        documents[part]?.hasCaret = true
-        documents[part]?.nativeEdit = MarkdownSourceEdit(expected: previous.value,
+        setCaret(NSRange(location: result.caret, length: 0), in: part)
+        guard var current = storedBuffer(part) else { return }
+        current.nativeEdit = MarkdownSourceEdit(expected: previous.value,
             mutation: MarkdownTextMutation(range: result.editRange, replacement: result.insertion))
+        storeBuffer(current, in: part)
     }
 
     func chooseLibrary() {

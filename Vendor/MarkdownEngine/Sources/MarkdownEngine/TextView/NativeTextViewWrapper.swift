@@ -267,6 +267,12 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
             }
         }
         let scrollView = ClampedScrollView()
+        if configuration.standardMarkdownOnly {
+            let clip = SourceTrackingClipView(frame: scrollView.contentView.frame)
+            clip.postsFrameChangedNotifications = true
+            clip.owner = scrollView
+            scrollView.contentView = clip
+        }
         scrollView.fitsContent = configuration.heightBehavior == .fitsContent
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = configuration.heightBehavior.wantsVerticalScroller(for: configuration.scrollers)
@@ -281,8 +287,8 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
             right: configuration.safeAreaInsets.trailing
         )
 
-        // Let NSTextView auto-initialize its own TextKit 2 stack via init(frame:).
-        let textView = NativeTextView(frame: .zero)
+        // Require TextKit 2 even when the OS's generic NSTextView default differs.
+        let textView = NativeTextView(usingTextLayoutManager: true)
 
         // Configure the auto-created text container.
         guard let textContainer = textView.textContainer,
@@ -317,10 +323,14 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         textView.isRichText = true
         let initialState = configuration.standardMarkdownOnly ? nil
             : WikiLinkService.makeDisplayState(from: text) { configuration.services.wikiLinks.name(forID: $0) }
-        textView.string = initialState?.display ?? text
+        // The standard source is installed once by the first update, after the
+        // native host has a text container and its sizing constraints.
+        if !configuration.standardMarkdownOnly { textView.string = initialState?.display ?? text }
         textView.standardHost = standardHost
         textView.delegate = context.coordinator
-        textView.isVerticallyResizable = true
+        // Intent Studio owns its scroll document height. AppKit's automatic
+        // size-to-fit on every width change would lay out the note twice.
+        textView.isVerticallyResizable = !configuration.standardMarkdownOnly
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.postsFrameChangedNotifications = true
         // Width and origin are driven by the container document view (see below).
@@ -365,25 +375,26 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         context.coordinator.layoutBridge = bridge
         textView.layoutBridge = bridge
 
-        // The document view is ALWAYS a container (`NativeTextViewContainer`) hosting
-        // the text view, the optional scroll-away header (a top band stacked ABOVE the
-        // text view as a sibling — disjoint frames, so body/header overlap is
-        // geometrically impossible), and, in reading-column mode, the full-width
-        // wide-table overlays around the centered fixed-width column. The text view
-        // keeps managing its own height; the container offsets it below the header
-        // band and sizes itself to the sum.
         let vpSize = scrollView.contentView.bounds.size
-        let container = NativeTextViewContainer(frame: NSRect(origin: .zero, size: vpSize))
-        container.autoresizingMask = [.width]
-        container.clipsToBounds = true
-        container.textView = textView
-        let initialWidth = configuration.readingWidth != nil ? textView.readingColumnWidth : vpSize.width
-        textView.frame = NSRect(x: 0, y: 0, width: initialWidth, height: textView.frame.height)
-        container.addSubview(textView)
-        scrollView.documentView = container
-        // Force full-document layout at init so paragraph heights are known
-        // upfront; otherwise TextKit 2 viewport layout causes scroll drift.
-        textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
+        if configuration.standardMarkdownOnly {
+            // Intent Studio does not use an upstream in-scroller header or a
+            // fixed-width reading column. A directly clipped TextKit 2 view
+            // avoids two frame trees measuring the same document and lets
+            // AppKit's visibility and hit-testing use the same geometry.
+            textView.frame = NSRect(origin: .zero, size: vpSize)
+            textView.autoresizingMask = [.width]
+            scrollView.documentView = textView
+        } else {
+            let container = NativeTextViewContainer(frame: NSRect(origin: .zero, size: vpSize))
+            container.autoresizingMask = [.width]
+            container.clipsToBounds = true
+            container.textView = textView
+            let initialWidth = configuration.readingWidth != nil ? textView.readingColumnWidth : vpSize.width
+            textView.frame = NSRect(x: 0, y: 0, width: initialWidth, height: textView.frame.height)
+            container.addSubview(textView)
+            scrollView.documentView = container
+            textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
+        }
 
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: -scrollView.contentInsets.top))
         scrollView.clampToInsets()
@@ -419,6 +430,10 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         ) { [weak scrollView, weak textView, weak coordinator = context.coordinator] _ in
             MainActor.assumeIsolated {
                 guard let scrollView, let textView, let coordinator else { return }
+                if textView.configuration.standardMarkdownOnly {
+                    coordinator.scheduleStandardImageViewport(in: textView)
+                    return
+                }
                 textView.revealWideTablesNearViewport()
                 // Refresh code-block overlays only on real viewport width changes, not on TextKit height-only echoes during typing.
                 let newWidth = scrollView.contentView.bounds.width
@@ -464,8 +479,13 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         ) { [weak scrollView, weak textView, weak coordinator = context.coordinator] _ in
             MainActor.assumeIsolated {
                 guard let scrollView, let textView, let coordinator else { return }
+                if textView.configuration.standardMarkdownOnly {
+                    // Several synchronous notifications can arrive while the
+                    // clip is sizing its document. Use only the final viewport.
+                    coordinator.scheduleStandardImageViewport(in: textView)
+                    return
+                }
                 textView.ensureVisibleLayout()
-                coordinator.scheduleStandardImageViewport(in: textView)
                 if coordinator.isWritingToolsActive {
                     coordinator.fixWritingToolsChildWindowIfNeeded(textView: textView)
                 }
@@ -480,6 +500,8 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: NSScrollView, context: Context) {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("swiftui.update", started) }
         guard let textView = nsView.nativeTextView else {
             return
         }
@@ -507,7 +529,7 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
                 if textView.isEditable != isEditable, let anchor = textView.sourceAnchor() {
                     textView.pendingModeAnchor = anchor
                 }
-                textView.isEditable = isEditable
+                if textView.isEditable != isEditable { textView.isEditable = isEditable }
                 context.coordinator.reconcileStandardHostEdit(standardHost, in: textView, source: text)
             }
         }
@@ -669,23 +691,30 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
             context.coordinator.lastWikiFingerprint = newWikiFingerprint
             context.coordinator.configuration.services = configuration.services
             textView.configuration.services = configuration.services
-            // Only an image change needs a layout re-measure; a wiki-link rename is style-only.
-            if imageChanged, let tlm = textView.textLayoutManager {
-                tlm.invalidateLayout(for: tlm.documentRange)
-            }
-            // Restyle live tv content — full rebuild would clobber paste-fresh embeds when `text` binding hasn't caught up.
-            let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
-            if fullRange.length > 0 {
-                context.coordinator.restyleParagraphs([fullRange], in: textView)
+            if configuration.standardMarkdownOnly {
+                // Mounting the local raster provider must not synchronously
+                // format the full source. Only the visible viewport can request it.
+                context.coordinator.lastImageViewportWidth = -1
+                context.coordinator.scheduleStandardImageViewport(in: textView)
+            } else {
+                // Only an image change needs a layout re-measure; a wiki-link rename is style-only.
+                if imageChanged, let tlm = textView.textLayoutManager {
+                    tlm.invalidateLayout(for: tlm.documentRange)
+                }
+                let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
+                if fullRange.length > 0 {
+                    context.coordinator.restyleParagraphs([fullRange], in: textView)
+                }
             }
         }
-        textView.isEditable = isEditable
-        textView.isSelectable = true
+        if textView.isEditable != isEditable { textView.isEditable = isEditable }
+        if !textView.isSelectable { textView.isSelectable = true }
         // Keep the caret ink the selection handler resolved (an extension span
         // can invert it); a plain bodyText reset here stomps it on every pass.
-        textView.insertionPointColor = isEditable
+        let caretColor: NSColor = isEditable
             ? (context.coordinator.resolvedCaretColor ?? context.coordinator.configuration.theme.bodyText)
             : .clear
+        if textView.insertionPointColor != caretColor { textView.insertionPointColor = caretColor }
         let fontChanged = (context.coordinator.fontName != fontName) || (context.coordinator.fontSize != fontSize)
         if let pendingDirectiveCompletion {
             if pendingDirectiveCompletion.documentId == documentId,

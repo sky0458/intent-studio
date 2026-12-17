@@ -8,6 +8,7 @@
 //  Draws code-block backgrounds, LaTeX images, and task checkboxes
 //  via NSTextLayoutFragment instead of NSLayoutManager glyph overrides.
 
+// Modified for Intent Studio: measure the same local-image surface that TextKit draws.
 import AppKit
 import CoreText
 
@@ -631,6 +632,33 @@ final class MarkdownTextLayoutFragment: NSTextLayoutFragment {
 
     // MARK: - LaTeX Images
 
+    /// Identical to painting coordinates, not the source line's rectangle.
+    /// A tall inline photo can overlap the clip after its source line left it.
+    func localImageBox(for source: NSRange, at point: CGPoint) -> CGRect? {
+        guard let ts = textStorage, let own = fragmentNSRange,
+              NSIntersectionRange(own, source).length > 0 else { return nil }
+        var box: CGRect?
+        ts.enumerateAttribute(.latexImage, in: own, options: []) { value, range, stop in
+            guard NSIntersectionRange(range, source).length > 0, let image = value as? NSImage,
+                  ts.attribute(.scrollableBlockNaturalWidth, at: range.location, effectiveRange: nil) == nil else { return }
+            box = embeddedImageDrawRect(image, attributesAt: range, in: ts, at: point)
+            if box != nil { stop.pointee = true }
+        }
+        return box
+    }
+
+    private func embeddedImageDrawRect(_ image: NSImage, attributesAt range: NSRange,
+                                       in ts: NSTextStorage, at point: CGPoint) -> CGRect? {
+        let boundsVal = ts.attribute(.latexBounds, at: range.location, effectiveRange: nil) as? NSValue
+        let bounds = boundsVal?.rectValue ?? CGRect(origin: .zero, size: image.size)
+        if ts.attribute(.latexIsBlock, at: range.location, effectiveRange: nil) as? Bool == true {
+            let offset = ts.attribute(.latexBlockOffsetY, at: range.location, effectiveRange: nil) as? CGFloat
+            return blockImageDrawRect(attrRange: range, imageBounds: bounds, blockOffsetY: offset, point: point)
+        }
+        guard let pos = drawPosition(forDocumentCharAt: range.location, point: point) else { return nil }
+        return CGRect(x: pos.x, y: pos.baselineY + bounds.origin.y - bounds.height, width: bounds.width, height: bounds.height)
+    }
+
     private func drawLatexImages(at point: CGPoint, in context: CGContext) {
         guard let ts = textStorage, let range = fragmentNSRange, range.length > 0 else { return }
 
@@ -647,23 +675,8 @@ final class MarkdownTextLayoutFragment: NSTextLayoutFragment {
                 return
             }
 
-            let boundsVal = ts.attribute(.latexBounds, at: attrRange.location, effectiveRange: nil) as? NSValue
-            let imageBounds = boundsVal?.rectValue ?? CGRect(origin: .zero, size: image.size)
-            let isBlock = ts.attribute(.latexIsBlock, at: attrRange.location, effectiveRange: nil) as? Bool ?? false
-            let blockOffsetY = ts.attribute(.latexBlockOffsetY, at: attrRange.location, effectiveRange: nil) as? CGFloat
-
-            guard let pos = drawPosition(forDocumentCharAt: attrRange.location, point: point) else { return }
-
-            let drawRect: CGRect
-            if isBlock {
-                guard let rect = blockImageDrawRect(attrRange: attrRange, imageBounds: imageBounds, blockOffsetY: blockOffsetY, point: point) else { return }
-                drawRect = rect
-            } else {
-                let descent = imageBounds.origin.y
-                drawRect = CGRect(x: pos.x,
-                                  y: pos.baselineY + descent - imageBounds.height,
-                                  width: imageBounds.width, height: imageBounds.height)
-            }
+            guard let drawRect = embeddedImageDrawRect(image, attributesAt: attrRange, in: ts, at: point) else { return }
+            let isBlock = ts.attribute(.latexIsBlock, at: attrRange.location, effectiveRange: nil) as? Bool == true
             image.draw(in: drawRect)
             if isBlock, let handle = ts.attribute(.imageResizeHandle, at: attrRange.location, effectiveRange: nil) as? ImageResizeHandleStyle {
                 drawResizeHandle(handle, around: drawRect)

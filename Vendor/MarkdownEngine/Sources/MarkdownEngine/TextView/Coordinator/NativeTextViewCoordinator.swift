@@ -181,6 +181,8 @@ import SwiftUI
     /// so that re-entrant pass is pure waste (measured 71ms on a 346k note). Mirrors
     /// the `didEnsureLayoutForCurrentDocument` suppression pattern.
     var isRebuildingDocument = false
+    static let viewportStylingThreshold = 16_384
+    var needsInitialViewportStyling = false
     var awaitingImageViewport = false
     var lastImageViewportWidth: CGFloat = 0
     var isApplyingHostSourceEdit = false

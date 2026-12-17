@@ -45,6 +45,8 @@ final class NativeTextView: NSTextView {
     var deferredAppearanceRefresh = false
     var pendingHostedPresentation: (source: Bool, editable: Bool)?
     var pendingModeAnchor: SourceViewportAnchor?
+    var lastMeasuredStandardExtent: (width: CGFloat, revision: UInt64, height: CGFloat)?
+
 
     // MARK: Configuration
     var configuration: MarkdownEditorConfiguration = .default {

@@ -377,3 +377,31 @@ private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws ->
 private func standardReferences(in source: String) -> [MarkdownReference] {
     StandardMarkdownInspection(source).links.map { MarkdownReference(href: $0.href, label: $0.label, image: $0.image) }
 }
+
+@Test func standardMarkdownResolvesEscapedSquareBracketOriginalsAcrossAttachmentRoots() throws {
+    let f = try VaultFixture()
+    let name = "图片 [待确认] (A) %25.png"
+    let inbox = f.parent.appending(path: name)
+    try sampleBitmap(.png, 25, 16).write(to: inbox)
+    let first = try f.paste([.file(inbox)])
+    let attachment = try #require(first.assets.first)
+    let ref = try #require(standardReferences(in: first.body.value).first)
+    #expect(ref.image && ref.href == attachment.markdownHref)
+    #expect(try f.store.markdownAsset(ref, demand: f.item).thumbnail?.width == 25)
+    _ = try f.store.setAttachmentDirectory("后续附件", for: f.project.name)
+    #expect(try f.store.attachments(in: f.project.name) == [attachment])
+    let prompt = try f.store.read(.prompt, of: f.item)
+    let linked = try f.store.link(attachment, at: prompt.value.utf16.count, to: .prompt, of: f.item, expecting: prompt)
+    #expect(linked.insertedLinks == 1 && linked.assets == [attachment])
+    #expect(try f.store.attachments(in: f.project.name) == [attachment])
+}
+
+
+@Test func standardMarkdownKeepsLiteralDoubleBracketsAndMatchesNestedLabelsInOnePass() {
+    let literal = String(repeating: "[尚未关闭 ", count: 1_200)
+    let source = literal + "\n\n[[编号] 原件](../../docs/example.txt)\n\n[[WikiLink]]"
+    let links = StandardMarkdownInspection(source).links
+    #expect(links.count == 1)
+    #expect(links.first?.label == "[编号] 原件")
+    #expect(links.first?.href == "../../docs/example.txt")
+}

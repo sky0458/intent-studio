@@ -315,16 +315,20 @@ enum InlineParser {
         // needs the full overlap list; everything else short-circuits on the
         // first one.
         func hasDisallowedClaimedOverlap(_ span: Span) -> Bool {
-            guard case .link(_, let textRange, _, _) = span else {
-                return claimed.overlaps(span.fullRange)
+            let label: NSRange
+            switch span {
+            case .link(_, let content, _, _): label = content
+            case .image(_, let content, _, _) where !registry.permitsPrivateSyntax: label = content
+            default: return claimed.overlaps(span.fullRange)
             }
-            return claimed.overlapping(span.fullRange).contains { !rangeContains(textRange, $0) }
+            return claimed.overlapping(span.fullRange).contains { !rangeContains(label, $0) }
         }
+        let labelEnds: [Int: Int]? = registry.permitsPrivateSyntax ? nil : standardLabelEnds(ns, length: len)
         var spans: [Span] = []
         var i = 0
         while i < len {
             if claimed.contains(i) { i += 1; continue }
-            if let span = matchClaimedSpan(ns, len, at: i, registry: registry),
+            if let span = matchClaimedSpan(ns, len, at: i, registry: registry, labelEnds: labelEnds),
                !hasDisallowedClaimedOverlap(span) {
                 spans.append(span)
                 i = NSMaxRange(span.fullRange)
@@ -335,8 +339,9 @@ enum InlineParser {
         return spans
     }
 
-    private static func matchClaimedSpan(_ ns: NSString, _ len: Int, at i: Int, registry: ExtensionRegistry) -> Span? {
-        if let span = matchBuiltIn(ns, len, at: i, permitsPrivateSyntax: registry.permitsPrivateSyntax) { return span }
+    private static func matchClaimedSpan(_ ns: NSString, _ len: Int, at i: Int, registry: ExtensionRegistry,
+                                         labelEnds: [Int: Int]?) -> Span? {
+        if let span = matchBuiltIn(ns, len, at: i, labelEnds: labelEnds) { return span }
         // Directives (`@font(size: 18){…}`) match after every built-in and
         // BEFORE the extension loop below, on the same terms as extension
         // spans: registered names only, and a rejection leaves the candidate
@@ -379,15 +384,17 @@ enum InlineParser {
     /// The built-in constructs, tried exclusively in fixed precedence order —
     /// the first branch whose trigger matches decides (nil = stays literal
     /// for built-ins), exactly the pre-extension behavior.
-    private static func matchBuiltIn(_ ns: NSString, _ len: Int, at i: Int, permitsPrivateSyntax: Bool) -> Span? {
+    private static func matchBuiltIn(_ ns: NSString, _ len: Int, at i: Int, labelEnds: [Int: Int]?) -> Span? {
         let c = ns.character(at: i)
         let c1 = peek(ns, i + 1, len)
-        let c2 = peek(ns, i + 2, len)
-        if c == bang, c1 == lbracket, c2 == lbracket { return permitsPrivateSyntax ? matchImageEmbed(ns, len, start: i) : nil }
-        if c == lbracket, c1 == lbracket { return permitsPrivateSyntax ? matchWikiLink(ns, len, start: i) : nil }
-        if c == bang, c1 == lbracket { return matchImage(ns, len, start: i) }
-        if c == lbracket { return matchLink(ns, len, start: i) }
-        if permitsPrivateSyntax, c == dollar, c1 != dollar { return matchInlineLatex(ns, len, start: i) }
+        if labelEnds == nil {
+            let c2 = peek(ns, i + 2, len)
+            if c == bang, c1 == lbracket, c2 == lbracket { return matchImageEmbed(ns, len, start: i) }
+            if c == lbracket, c1 == lbracket { return matchWikiLink(ns, len, start: i) }
+            if c == dollar, c1 != dollar { return matchInlineLatex(ns, len, start: i) }
+        }
+        if c == bang, c1 == lbracket { return matchImage(ns, len, start: i, labelEnds: labelEnds) }
+        if c == lbracket { return matchLink(ns, len, start: i, labelEnds: labelEnds) }
         return nil
     }
 
@@ -477,9 +484,9 @@ enum InlineParser {
     }
 
     /// `![ alt ]( url )`
-    private static func matchImage(_ ns: NSString, _ len: Int, start i: Int) -> Span? {
+    private static func matchImage(_ ns: NSString, _ len: Int, start i: Int, labelEnds: [Int: Int]?) -> Span? {
         let altStart = i + 2
-        guard let closeBracket = findChar(ns, len, from: altStart, char: rbracket),
+        guard let closeBracket = (labelEnds == nil ? findChar(ns, len, from: altStart, char: rbracket) : labelEnds?[altStart - 1]),
               peek(ns, closeBracket + 1, len) == lparen,
               let closeParen = balancedParen(ns, len, from: closeBracket + 2) else { return nil }
         let urlStart = closeBracket + 2
@@ -498,9 +505,9 @@ enum InlineParser {
     }
 
     /// `[ text ]( url )`
-    private static func matchLink(_ ns: NSString, _ len: Int, start i: Int) -> Span? {
+    private static func matchLink(_ ns: NSString, _ len: Int, start i: Int, labelEnds: [Int: Int]?) -> Span? {
         let textStart = i + 1
-        guard let closeBracket = findChar(ns, len, from: textStart, char: rbracket),
+        guard let closeBracket = (labelEnds == nil ? findChar(ns, len, from: textStart, char: rbracket) : labelEnds?[textStart - 1]),
               closeBracket > textStart,
               peek(ns, closeBracket + 1, len) == lparen,
               let closeParen = balancedParen(ns, len, from: closeBracket + 2) else { return nil }
@@ -551,6 +558,30 @@ enum InlineParser {
             k += 1
         }
         return nil
+    }
+
+    /// Each opening bracket is considered once. An unfinished dense line
+    /// cannot cause a fresh suffix scan for every possible label start.
+    private static func standardLabelEnds(_ text: NSString, length: Int) -> [Int: Int] {
+        guard text.range(of: "[").location != NSNotFound else { return [:] }
+        var stack: [Int] = []
+        var matching: [Int: Int] = [:]
+        var i = 0
+        while i < length {
+            let c = text.character(at: i)
+            if c == newline || c == 0x0D {
+                stack.removeAll(keepingCapacity: true)
+            } else if c == backslash, i + 1 < length, isAsciiPunctuationChar(text.character(at: i + 1)) {
+                i += 2
+                continue
+            } else if c == lbracket {
+                stack.append(i)
+            } else if c == rbracket, let last = stack.popLast() {
+                matching[last] = i
+            }
+            i += 1
+        }
+        return matching
     }
 
     private static func findChar(_ ns: NSString, _ len: Int, from: Int, char: unichar) -> Int? {

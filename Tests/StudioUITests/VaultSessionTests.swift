@@ -684,3 +684,62 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     try model.flush()
     #expect(try store.read(.prompt, of: demand).value == source + "你😀")
 }
+
+@MainActor
+@Test func v4OffscreenWideTableRendersAndScrollsAfterEnteringNativeClip() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "intent-v4-wide-table-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let model = VaultSession(root: root, preferences: false)
+    let store = try #require(model.store)
+    let project = try store.createProject("表格")
+    let demand = try store.createDemand("窗口滚动", in: project.name)
+    let heading = (0..<14).map { "字段 \($0)" }.joined(separator: " | ")
+    let divider = Array(repeating: "---", count: 14).joined(separator: " | ")
+    let fields = Array(repeating: "原文", count: 14).joined(separator: " | ")
+    let source = String(repeating: "一条真实的正文，不在表格内。\n\n", count: 45)
+        + "| \(heading) |\n| \(divider) |\n| \(fields) |\n\n表格后仍可编辑。"
+    _ = try store.save(source, to: .requirement, of: demand, expecting: store.read(.requirement, of: demand))
+    try model.select(demand)
+    model.direction(.sideBySide)
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 900, height: 605)
+    let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let host = NSHostingView(rootView: VaultWindow(session: model))
+    window.contentView = host
+    host.frame = frame
+    host.layoutSubtreeIfNeeded()
+    let body = try #require(descendants(host, of: NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-需求正文" })
+    let prompt = try #require(descendants(host, of: NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
+    #expect(window.makeFirstResponder(prompt))
+    let outer = try #require(body.enclosingScrollView)
+    func renderedTable() -> NSScrollView? {
+        descendants(body, of: NSScrollView.self).first {
+            $0.hasHorizontalScroller && ($0.documentView as? NSImageView)?.image != nil
+        }
+    }
+    let location = (source as NSString).range(of: "| \(heading)").location
+    #expect(location != NSNotFound)
+    for _ in 0..<80 {
+        body.scrollRangeToVisible(NSRange(location: location, length: 0))
+        try await Task.sleep(for: .milliseconds(16))
+        host.layoutSubtreeIfNeeded()
+        if renderedTable() != nil && outer.contentView.bounds.origin.y > 200 { break }
+    }
+    #expect(outer.contentView.bounds.origin.y > 200)
+    let overlay = try #require(renderedTable())
+    #expect((overlay.documentView?.frame.width ?? 0) > overlay.contentView.bounds.width)
+    var desired = overlay.contentView.bounds
+    desired.origin.x = 30
+    overlay.contentView.scroll(to: overlay.contentView.constrainBoundsRect(desired).origin)
+    overlay.reflectScrolledClipView(overlay.contentView)
+    #expect(overlay.contentView.bounds.minX > 0)
+    #expect(window.makeFirstResponder(body))
+    body.setSelectedRange(NSRange(location: location + 3, length: 0))
+    for _ in 0..<40 where renderedTable() != nil { try await Task.sleep(for: .milliseconds(16)) }
+    #expect(renderedTable() == nil)
+    #expect(body.string.utf8.elementsEqual(source.utf8))
+    #expect(try store.promptVersions(of: demand).isEmpty)
+}

@@ -145,6 +145,7 @@ extension NativeTextViewCoordinator {
         let range = NSRange(location: 0, length: storage.length)
         let anchor = view.sourceAnchor()
         if sourceMode {
+            view.lastMeasuredStandardExtent = nil
             activeTokenIndices.removeAll()
             view.removeAllWideTableOverlays()
             let (font, base) = TextStylingService.makeBaseFontAndStyle(
@@ -152,6 +153,9 @@ extension NativeTextViewCoordinator {
             storage.setAttributes([.font: font, .foregroundColor: configuration.theme.bodyText, .paragraphStyle: base], range: range)
             view.typingAttributes = TextStylingService.makeBaseTypingAttributes(font: font, paragraphStyle: base,
                                                                                theme: configuration.theme)
+        } else if range.length >= Self.viewportStylingThreshold {
+            needsInitialViewportStyling = true
+            scheduleStandardImageViewport(in: view)
         } else if range.length > 0 {
             restyleParagraphs([range], in: view)
         }
@@ -233,10 +237,18 @@ extension MarkdownEditorAccess {
 
     /// Async providers call this only on the editor currently hosting that
     /// document. The parser and viewport re-check the current source reference.
-    public static func refreshLocalImage(_ href: String, in view: NSTextView, resumeDeferredWork: Bool = false) {
+    public static func refreshLocalImage(_ href: String, in view: NSTextView, provider: AnyHashable,
+                                         resized: Bool, resumeDeferredWork: Bool = false) {
         guard let editor = view as? NativeTextView, let coordinator = editor.delegate as? NativeTextViewCoordinator,
-              let window = coordinator.configuration.standardImageRange,
-              !editor.hasMarkedText(), !editor.configuration.rawSourceMode else { return }
+              coordinator.configuration.services.images.fingerprint() == provider,
+              !editor.hasMarkedText(), !editor.configuration.rawSourceMode,
+              let clipRange = editor.standardVisibleSourceRange() else { return }
+        if coordinator.configuration.standardImageRange != clipRange {
+            if resized { editor.lastMeasuredStandardExtent = nil }
+            coordinator.lastImageViewportWidth = -1
+            coordinator.scheduleStandardImageViewport(in: editor)
+            return
+        }
         if resumeDeferredWork {
             coordinator.lastImageViewportWidth = -1
             coordinator.scheduleStandardImageViewport(in: editor)
@@ -244,15 +256,18 @@ extension MarkdownEditorAccess {
         let source = editor.string
         let ns = source as NSString
         let ranges = coordinator.parsedDocument(for: source).tokens.compactMap { token -> NSRange? in
-            guard token.kind == .imageLink, NSIntersectionRange(window, token.range).length > 0,
+            guard token.kind == .imageLink, NSIntersectionRange(clipRange, token.range).length > 0,
                   StandardMarkdownInspection.link(token, source: ns)?.href == href else { return nil }
             return ns.paragraphRange(for: token.range)
         }
-        if !ranges.isEmpty {
-            let anchor = editor.sourceAnchor()
-            coordinator.restyleParagraphs(ranges, in: editor)
-            editor.restoreSourceAnchor(anchor)
-        }
+        guard !ranges.isEmpty else { return }
+        // The pixel-ready pass is normally the same reservation. Do not try to
+        // reposition a trackpad or scrollbar that has already advanced.
+        let anchor = resized ? editor.sourceAnchor() : nil
+        if resized { editor.lastMeasuredStandardExtent = nil }
+        coordinator.restyleParagraphs(ranges, in: editor)
+        if let scroll = editor.enclosingScrollView { editor.recalcOverscroll(for: scroll, debugTag: "localImageReady") }
+        editor.restoreSourceAnchor(anchor)
     }
 }
 
@@ -263,31 +278,51 @@ extension NativeTextViewCoordinator {
         DispatchQueue.main.async { [weak self, weak editor] in
             guard let self else { return }
             awaitingImageViewport = false
-            guard let editor, !editor.hasMarkedText(), !editor.configuration.rawSourceMode,
-                  let layout = editor.textLayoutManager, let content = layout.textContentManager,
-                  let viewport = layout.textViewportLayoutController.viewportRange else { return }
+            guard let editor, !editor.hasMarkedText() else { return }
+            editor.ensureVisibleLayout()
+            defer {
+                editor.revealWideTablesNearViewport()
+                (editor.enclosingScrollView as? ClampedScrollView)?.settleSourceResizeAnchor(for: editor)
+            }
+            guard !editor.configuration.rawSourceMode, let next = editor.standardVisibleSourceRange() else { return }
             let length = editor.textStorage?.length ?? 0
-            let from = content.offset(from: content.documentRange.location, to: viewport.location)
-            let to = content.offset(from: content.documentRange.location, to: viewport.endLocation)
-            guard from >= 0, to >= from, from <= length else { return }
-            let next = NSRange(location: from, length: min(to, length) - from)
             let width = editor.textContainer?.size.width ?? 0
             let previous = self.configuration.standardImageRange
-            guard next != previous || abs(lastImageViewportWidth - width) > 0.5 else { return }
+            let refreshVisible = needsInitialViewportStyling || abs(lastImageViewportWidth - width) > 0.5
+            guard refreshVisible || next != previous else { return }
+            needsInitialViewportStyling = false
             self.configuration.standardImageRange = next
             editor.configuration.standardImageRange = next
             lastImageViewportWidth = width
             let source = editor.string
             let ns = source as NSString
-            let ranges = self.parsedDocument(for: source).tokens.compactMap { token -> NSRange? in
-                guard token.kind == .imageLink, NSMaxRange(token.range) <= length,
-                      NSIntersectionRange(next, token.range).length > 0
-                        || previous.map({ NSIntersectionRange($0, token.range).length > 0 }) == true else { return nil }
+            var ranges = self.parsedDocument(for: source).tokens.compactMap { token -> NSRange? in
+                guard token.kind == .imageLink, NSMaxRange(token.range) <= length else { return nil }
+                let now = NSIntersectionRange(next, token.range).length > 0
+                let was = previous.map { NSIntersectionRange($0, token.range).length > 0 } ?? false
+                guard now != was || (now && refreshVisible) else { return nil }
                 return ns.paragraphRange(for: token.range)
             }
+            let layoutChanges = length >= Self.viewportStylingThreshold && next.length > 0
+            if layoutChanges {
+                if refreshVisible {
+                    ranges.append(next)
+                } else if let previous {
+                    // Paragraphs already styled at the same width do not change
+                    // when the clip edge crosses a different source line.
+                    let leading = NSRange(location: next.location, length: max(0, min(NSMaxRange(next), previous.location) - next.location))
+                    let lowerStart = max(next.location, NSMaxRange(previous))
+                    let trailing = NSRange(location: lowerStart, length: max(0, NSMaxRange(next) - lowerStart))
+                    if leading.length > 0 { ranges.append(leading) }
+                    if trailing.length > 0 { ranges.append(trailing) }
+                } else {
+                    ranges.append(next)
+                }
+            }
             guard !ranges.isEmpty else { return }
-            let anchor = editor.sourceAnchor()
+            let anchor = layoutChanges ? editor.sourceAnchor() : nil
             self.restyleParagraphs(ranges, in: editor)
+            if let scroll = editor.enclosingScrollView { editor.recalcOverscroll(for: scroll, debugTag: "imageViewport") }
             editor.restoreSourceAnchor(anchor)
         }
     }

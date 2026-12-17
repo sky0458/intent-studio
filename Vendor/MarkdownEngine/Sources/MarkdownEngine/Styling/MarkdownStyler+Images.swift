@@ -41,23 +41,42 @@ extension MarkdownStyler {
             let url = ctx.nsText.substring(with: urlRange)
             let isActive = ctx.activeTokenIndices.contains(idx)
 
-            let requesting: EmbeddedImageRequest
-            if ctx.configuration.standardMarkdownOnly {
-                guard !isActive, let visible = ctx.configuration.standardImageRange,
-                      NSIntersectionRange(visible, token.range).length > 0,
-                      let link = StandardMarkdownInspection.link(token, source: ctx.nsText) else { continue }
-                requesting = EmbeddedImageRequest(name: url, standardLink: link)
-            } else {
-                requesting = EmbeddedImageRequest(name: url)
-            }
-            let pixelImage = ctx.services.images.image(for: requesting)
+            let pixelImage: NSImage?
             let image: NSImage
-            if let pixelImage { image = pixelImage }
-            else if let link = requesting.standardLink {
-                image = standardImagePlaceholder(link, status: ctx.services.images.placeholderStatus(for: link), theme: ctx.configuration.theme)
+            if ctx.configuration.standardMarkdownOnly {
+                guard !isActive, let link = StandardMarkdownInspection.link(token, source: ctx.nsText) else { continue }
+                let eligible = ctx.configuration.standardImageRange.map { NSIntersectionRange($0, token.range).length > 0 } ?? false
+                if eligible {
+                    pixelImage = ctx.services.images.image(for: EmbeddedImageRequest(name: url, standardLink: link))
+                    if let pixelImage { image = pixelImage }
+                    else if let size = ctx.services.images.retainedImageSize(for: link) {
+                        image = NSImage(size: size, flipped: false) { _ in true }
+                    } else {
+                        image = standardImagePlaceholder(link, status: ctx.services.images.placeholderStatus(for: link),
+                                                         reservesPhoto: link.href.hasPrefix("../../"), theme: ctx.configuration.theme)
+                    }
+                } else if let size = ctx.services.images.retainedImageSize(for: link) {
+                    // Evict pixels, not the space already occupied by the image.
+                    // Otherwise photos above the viewport collapse as one scrolls
+                    // past them and repeatedly move the next reference out of view.
+                    pixelImage = nil
+                    image = NSImage(size: size, flipped: false) { _ in true }
+                } else if link.href.hasPrefix("../../") {
+                    // Reserve an estimated photo box without reading its file.
+                    // The true aspect ratio replaces this estimate after it enters
+                    // the viewport. Geometry is not tied to cache residency.
+                    pixelImage = nil
+                    image = NSImage(size: NSSize(width: 1024, height: 576), flipped: false) { _ in true }
+                } else {
+                    continue
+                }
             } else {
-                appendSecondaryMarkers(for: token, to: &attrs, theme: ctx.configuration.theme)
-                continue
+                guard let photo = ctx.services.images.image(for: EmbeddedImageRequest(name: url)) else {
+                    appendSecondaryMarkers(for: token, to: &attrs, theme: ctx.configuration.theme)
+                    continue
+                }
+                pixelImage = photo
+                image = photo
             }
 
             let imageEmbedConfig = ctx.configuration.imageEmbed
@@ -131,18 +150,19 @@ extension MarkdownStyler {
         return attrs
     }
 
-    private static func standardImagePlaceholder(_ link: MarkdownLinkEvent, status: String, theme: MarkdownEditorTheme) -> NSImage {
+    private static func standardImagePlaceholder(_ link: MarkdownLinkEvent, status: String, reservesPhoto: Bool, theme: MarkdownEditorTheme) -> NSImage {
         let pathEnd = link.href.split(separator: "/").last.map(String.init)
         let file = pathEnd.flatMap { $0.removingPercentEncoding } ?? link.label
         let name = file.isEmpty ? "本地图片" : String(file.prefix(65))
         let caption = NSAttributedString(string: status + " · " + name, attributes: [
             .font: NSFont.systemFont(ofSize: 13), .foregroundColor: theme.mutedText
         ])
-        let width = min(440, max(125, caption.size().width + 25))
-        return NSImage(size: NSSize(width: width, height: 34), flipped: false) { rect in
+        let width = reservesPhoto ? 1024 : min(440, max(125, caption.size().width + 25))
+        let height: CGFloat = reservesPhoto ? 576 : 34
+        return NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
             theme.mutedText.withAlphaComponent(0.085).setFill()
             NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
-            caption.draw(with: CGRect(x: 10, y: 6, width: rect.width - 20, height: 22),
+            caption.draw(with: CGRect(x: 10, y: max(6, rect.height - 26), width: rect.width - 20, height: 22),
                          options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
             return true
         }

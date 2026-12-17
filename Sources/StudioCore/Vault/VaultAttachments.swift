@@ -40,16 +40,19 @@ extension VaultStore {
     public func attachments(in project: String) throws -> [VaultAttachment] {
         try atRoot { root in
             let project = try Self.projectFolder(project, in: root)
-            let path = try VaultPaths.attachments(Self.project(project).attachmentDirectory)
-            let parent: VaultDirectory
-            do { parent = try project.directory(path) }
-            catch VaultError.system(_, let code) where code == ENOENT { return [] }
-            return try VaultAttachmentGroup.allCases.flatMap { group -> [VaultAttachment] in
-                guard try parent.node(group.rawValue) != nil else { return [] }
-                let folder = try parent.directory(group.rawValue)
-                return try Self.sortedNames(folder).compactMap { name in
-                    guard try folder.node(name) == .file else { return nil }
-                    return Self.attachment(group, path: path, name: name)
+            var seen = Set<String>()
+            return try Self.approvedAttachmentRoots(in: project).flatMap { path -> [VaultAttachment] in
+                let parent: VaultDirectory
+                do { parent = try project.directory(path) }
+                catch VaultError.system(_, let code) where code == ENOENT { return [] }
+                return try VaultAttachmentGroup.allCases.flatMap { group -> [VaultAttachment] in
+                    guard try parent.node(group.rawValue) != nil else { return [] }
+                    let folder = try parent.directory(group.rawValue)
+                    return try Self.sortedNames(folder).compactMap { name in
+                        guard try folder.node(name) == .file else { return nil }
+                        let asset = Self.attachment(group, path: path, name: name)
+                        return seen.insert(asset.id).inserted ? asset : nil
+                    }
                 }
             }
         }
@@ -78,9 +81,10 @@ extension VaultStore {
     private static func verifyAttachment(_ asset: VaultAttachment, project: String,
                                          in root: VaultDirectory) throws -> [String] {
         let directory = try projectFolder(project, in: root)
-        let path = try VaultPaths.attachments(Self.project(directory).attachmentDirectory)
         guard VaultDirectory.isComponent(asset.filename),
-              Self.attachment(asset.group, path: path, name: asset.filename) == asset else {
+              let path = try Self.approvedAttachmentRoots(in: directory).first(where: {
+                  Self.attachment(asset.group, path: $0, name: asset.filename) == asset
+              }) else {
             throw VaultError.unsupported("附件路径已改变")
         }
         _ = try directory.directory(path).directory(asset.group.rawValue).reader(asset.filename)

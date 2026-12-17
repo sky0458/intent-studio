@@ -16,7 +16,7 @@ Status: integration branch. A green build is not permission to release. Do not m
 | AC-04 · FR-07 | AppKit’s marked-text API, committed Unicode and Emoji, provisional text not persisted | Real macOS Pinyin candidate selection, composition/cancel, edit around ZWJ and Chinese punctuation, both panes |
 | AC-05/06 · FR-02,08–10 | Isolated pasteboard with image / Finder files / text; paste and drop coordinates; actual PNG/JPEG pixels | Finder batch drag at a known spot, screenshot paste in each pane, material paste with and without prior caret |
 | AC-07 · FR-11 | One shared physical file across both panes; undo, redo, work files and preserved Prompt history | Verify user-visible duplicate status and normal editing after undo |
-| AC-08 · FR-09, NFR-06 | Scroll through 20 legitimate images; image dimensions, aspect/range and resource budgets | Double-click fullscreen-sized image; zoom, Esc, copy, Finder and edit link; resize two panes with mixed pictures and tables |
+| AC-08 · FR-09, NFR-06 | Scroll through 20 legitimate images on both passes; check clip geometry, exact native drawing color, image dimensions and aspect | Double-click fullscreen-sized image; zoom, Esc, copy, Finder and edit link; resize two panes with mixed pictures and tables |
 | AC-09 · FR-09,17 | Reject outside/symbolic/network paths; corrupted/oversized asset yields no real pixel; original bytes retained | Broken and remote placeholders stay editable, never open automatically |
 | AC-10 · FR-12–14 | Prompt V1/V2, exact clipboard bytes, explicit save/restore vs cancel, independent originals | Verify disclosure and history mode at the user entry point |
 | AC-11 · FR-15,17 | Packaged app, physically move vault; references with 中文, spaces, brackets, literal percent sequences | Run the synthetic vault from a new location on macOS 14 |
@@ -34,6 +34,17 @@ swift test -j 2
 ./Scripts/smoke.sh
 codesign --verify --deep --strict "dist/Intent Studio.app"
 ~~~
+
+The packaged executable can record a repeatable diagnostic without opening a real library:
+
+~~~sh
+root="$(mktemp -d)/diagnostics"
+INTENT_STUDIO_BUILD_SHA="$(git rev-parse HEAD)" \
+  'dist/Intent Studio.app/Contents/MacOS/IntentStudio' \
+  --v4-native-diagnostics "$root" 60
+~~~
+
+The report preserves the clip offsets, source visibility, and native drawing color for 20 PNG/JPEG files on each pass; timings distinguish cold mounting, committed input in the model, and the subsequent host layout. Split samples check the two mounted editors' settled geometry; RSS samples record resident memory, not private footprint. The native image renderer is rasterized offscreen inside the actual clip, not merely inspected for a cached bitmap. CI uses a 3-second functional run without treating its virtual host latency or lack of physical IME as performance acceptance.
 
 The uploaded public artifact remains a main-branch release operation. Branch Actions may run build/test/sign/package validation without publishing an artifact.
 

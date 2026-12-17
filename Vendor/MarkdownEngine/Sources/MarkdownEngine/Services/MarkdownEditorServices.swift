@@ -85,10 +85,12 @@ public protocol EmbeddedImageProvider: Sendable {
     /// typically combine the IDs of all known images.
     func fingerprint() -> AnyHashable
     func placeholderStatus(for link: MarkdownLinkEvent) -> String
+    func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize?
 }
 
 public extension EmbeddedImageProvider {
     func placeholderStatus(for link: MarkdownLinkEvent) -> String { "图片" }
+    func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize? { nil }
 }
 
 /// What the engine asks an `EmbeddedImageProvider` for.

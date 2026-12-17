@@ -11,7 +11,7 @@
 
 - Integrate only upstream core and its tests without remote SwiftPM dependencies.
 - Swift 6 concurrency: preserve the parser’s locks, synchronize shared bitmap-cache bookkeeping, isolate the native cursor and file-drop collection, and keep opt-in diagnostics per thread.
-
 - Add the standard-Markdown host policy (one source buffer, native mode and focus updates, protected IME, exact copy/paste, no private storage transforms or Writing Tools), TextKit 2 source anchors, and scoped safe media adapter callbacks.
+- In the standard workbench, use the text view as the native clip document, preserve source anchors through scrollbar reflow, and coalesce resize and scroll notifications. Long-document markup and local raster decoding prioritize the viewport. Raster cache eviction does not change image geometry.
 - Use native AppKit UI for source-safe file drop, image/link activation, Markdown formatting shortcuts, and code labels/copy. Shared async decoding and vault ownership remain in Intent Studio.
 - Port upstream AppKit test harnesses to Swift 6 without removing their assertions; group them with the original app checks and V4 native acceptance tests.

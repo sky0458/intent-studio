@@ -9,6 +9,8 @@
 //  scroll-position restoration.
 //
 
+// Modified for Intent Studio: viewport-bounded native editor layout.
+
 import AppKit
 
 extension NativeTextView {
@@ -22,14 +24,18 @@ extension NativeTextView {
         targetWidth: CGFloat? = nil,
         debugTag: String = "?"
     ) {
+        if configuration.standardMarkdownOnly, scrollView.contentView.bounds.width < 32 { return }
         let lineHeight = layoutBridgeDefaultLineHeight(for: self.baseFont, using: layoutBridge)
         // File switch/resize forces full layout until height settles; typing stays O(edit).
-        if debugTag == "?" { pendingFullLayoutMeasure = true }
-        let forcedFullLayout = pendingFullLayoutMeasure
-        let measured = measuredBaseContentHeight(
-            minimumHeight: lineHeight,
-            forceFullLayout: pendingFullLayoutMeasure
-        )
+        if debugTag == "?", !configuration.standardMarkdownOnly { pendingFullLayoutMeasure = true }
+        let forcedFullLayout = pendingFullLayoutMeasure && !configuration.standardMarkdownOnly
+        let measured: CGFloat
+        if configuration.standardMarkdownOnly,
+           (textStorage?.length ?? 0) >= NativeTextViewCoordinator.viewportStylingThreshold {
+            measured = viewportEstimatedContentHeight(minimumHeight: lineHeight)
+        } else {
+            measured = measuredBaseContentHeight(minimumHeight: lineHeight, forceFullLayout: forcedFullLayout)
+        }
         let visibleHeight = scrollView.contentView.bounds.height
         let resolvedOverscroll = resolvedOverscroll(
             baseContentHeight: measured,
@@ -37,7 +43,16 @@ extension NativeTextView {
             lineHeight: lineHeight
         )
 
-        let baseHeightChanged = abs(measured - baseContentHeight) > 0.5
+        let resolvedHeight: CGFloat
+        if configuration.standardMarkdownOnly,
+           let exact = lastMeasuredStandardExtent,
+           exact.revision == (delegate as? NativeTextViewCoordinator)?.parseGeneration,
+           abs(exact.width - (textContainer?.size.width ?? frame.width)) < 0.5 {
+            resolvedHeight = max(measured, exact.height)
+        } else {
+            resolvedHeight = measured
+        }
+        let baseHeightChanged = abs(resolvedHeight - baseContentHeight) > 0.5
         let overscrollChanged = abs(resolvedOverscroll - activeBottomOverscroll) > 0.5
         // Height settled → stop forcing full layout (until the next switch/resize).
         if !(baseHeightChanged || overscrollChanged) { pendingFullLayoutMeasure = false }
@@ -48,7 +63,7 @@ extension NativeTextView {
             "overscroll[\(debugTag)]: fullLayout=\(forcedFullLayout ? 1 : 0) h=\(Int(measured))\(baseHeightChanged ? " hChanged" : "")\(overscrollChanged ? " osChanged" : "")"
         }
         guard baseHeightChanged || overscrollChanged else { return }
-        baseContentHeight = measured
+        baseContentHeight = resolvedHeight
         activeBottomOverscroll = resolvedOverscroll
         applyManagedFrameSize(width: targetWidth ?? frame.size.width)
     }
@@ -90,6 +105,49 @@ extension NativeTextView {
             visibleHeight: visibleHeight,
             lineHeight: lineHeight
         )
+    }
+
+    /// For large standard Markdown notes, TextKit 2 can provide estimated
+    /// scroll geometry without laying out the entire tail while typing or
+    /// resizing. Keep exact clipping and caret positions in the laid-out
+    /// viewport; a jump to an unmeasured line still asks the layout manager
+    /// for that source range.
+    private func viewportEstimatedContentHeight(minimumHeight: CGFloat) -> CGFloat {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("text.estimate", started) }
+        guard let layout = textLayoutManager, let text = textStorage else { return minimumHeight }
+        let native = layout.usageBoundsForTextContainer.maxY
+        let minimum = ceil(minimumHeight + textContainerInset.height * 2)
+        let estimate = native > 1 && native.isFinite ? native : (
+            ceil(Double(text.length) / Double(max(12, (textContainer?.size.width ?? 300) / (baseFont.pointSize * 0.62))))
+            * minimumHeight
+        )
+        return max(minimum, ceil(estimate + textContainerInset.height * 2))
+    }
+
+    /// The cheap TextKit proposal is allowed to be approximate until the reader
+    /// reaches it. At that boundary resolve actual tail geometry once per change,
+    /// before the clip can clamp the user out of the last source lines.
+    @discardableResult
+    private func settleStandardScrollableEnd(in scroll: NSScrollView) -> Bool {
+        guard configuration.standardMarkdownOnly, scroll.contentView.bounds.width > 32,
+              let coordinator = delegate as? NativeTextViewCoordinator else { return false }
+        let width = textContainer?.size.width ?? frame.width
+        let revision = coordinator.parseGeneration
+        if let previous = lastMeasuredStandardExtent, previous.revision == revision, abs(previous.width - width) < 0.5 {
+            return false
+        }
+        // Latch before frame changes post their nested clip notifications.
+        lastMeasuredStandardExtent = (width, revision, baseContentHeight)
+        let lineHeight = layoutBridgeDefaultLineHeight(for: self.baseFont, using: layoutBridge)
+        let actual = measuredBaseContentHeight(minimumHeight: lineHeight, forceFullLayout: true)
+        lastMeasuredStandardExtent = (width, revision, actual)
+        guard abs(actual - baseContentHeight) > 0.5 else { return false }
+        baseContentHeight = actual
+        activeBottomOverscroll = resolvedOverscroll(baseContentHeight: actual,
+            visibleHeight: scroll.contentView.bounds.height, lineHeight: lineHeight)
+        applyManagedFrameSize(width: frame.width)
+        return true
     }
 
     func measuredBaseContentHeight(minimumHeight: CGFloat, forceFullLayout: Bool = false) -> CGFloat {
@@ -249,6 +307,8 @@ extension NativeTextView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("text.size", started) }
         if isApplyingManagedFrameSize {
             super.setFrameSize(newSize)
             return
@@ -265,10 +325,12 @@ extension NativeTextView {
         // width-adaptive table at the previous width.
         let widthChanged = newSize.width != frame.size.width
         if widthChanged {
-            pendingFullLayoutMeasure = true   // re-wrap → re-measure height against a full layout
+            let needsInitialHeight = configuration.standardMarkdownOnly && frame.height < 2 && newSize.width > 32
+            pendingFullLayoutMeasure = !configuration.standardMarkdownOnly
             isApplyingManagedFrameSize = true
             super.setFrameSize(NSSize(width: newSize.width, height: frame.size.height))
             isApplyingManagedFrameSize = false
+            if needsInitialHeight { recalcOverscroll(for: scrollView, targetWidth: newSize.width, debugTag: "firstClipSize") }
         }
 
         if widthChanged {
@@ -326,13 +388,15 @@ extension NativeTextView {
     }
 
     private func performTableWidthChangeUpdate() {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("tables.width", started) }
         var layoutAlreadySettled = false
         var wideTableAnchorRanges: [NSRange]?
         if configuration.readingWidth == nil {
             wideTableAnchorRanges = (delegate as? NativeTextViewCoordinator)?
                 .restyleTablesForWidthChange(in: self)
             if let scrollView = enclosingScrollView {
-                pendingFullLayoutMeasure = true
+                pendingFullLayoutMeasure = !configuration.standardMarkdownOnly
                 recalcOverscroll(
                     for: scrollView,
                     targetWidth: frame.width,
@@ -346,6 +410,9 @@ extension NativeTextView {
             layoutAlreadySettled: layoutAlreadySettled,
             knownWideTableAnchorRanges: wideTableAnchorRanges
         )
+        if configuration.standardMarkdownOnly {
+            (delegate as? NativeTextViewCoordinator)?.scheduleStandardImageViewport(in: self)
+        }
     }
 
     override func scrollRangeToVisible(_ range: NSRange) {
@@ -371,7 +438,7 @@ extension NativeTextView {
             return
         }
         // Only the reading column needs manual reveal; default keeps AppKit's native implementation.
-        guard configuration.readingWidth != nil else {
+        guard configuration.readingWidth != nil || configuration.standardMarkdownOnly else {
             super.scrollRangeToVisible(range)
             return
         }
@@ -412,11 +479,16 @@ extension NativeTextView {
                 return rect
             }
             revealRect = caretSegmentRect(fallback: revealRect)
-            var frame = rectInClipView(revealRect)
+            func clipRect(_ rect: CGRect) -> CGRect {
+                configuration.standardMarkdownOnly
+                    ? rectInClipView(rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y))
+                    : rectInClipView(rect)
+            }
+            var frame = clipRect(revealRect)
             let visibleTop = cv.bounds.origin.y + insetsTop
             let visibleBottom = cv.bounds.origin.y + cv.bounds.height
             let margin: CGFloat = 24
-            if frame.minY < visibleTop || frame.maxY > visibleBottom {
+            if !configuration.standardMarkdownOnly && (frame.minY < visibleTop || frame.maxY > visibleBottom) {
                 // The caret's Y is the sum of the fragment heights above it;
                 // while any of those are estimate-only (a table image estimates
                 // as one text line, ~250pt short), the caret reads far too high
@@ -431,7 +503,13 @@ extension NativeTextView {
                     PerfTrace.accumulate("revealSettle") { tlm.ensureLayout(for: settleRange) }
                 }
                 revealRect = caretSegmentRect(fallback: revealRect)
-                frame = rectInClipView(revealRect)
+                frame = clipRect(revealRect)
+            }
+            if configuration.standardMarkdownOnly, range.location >= max(1, docLength - 2_000),
+               frame.maxY >= baseContentHeight - 48 && frame.maxY > visibleBottom,
+               settleStandardScrollableEnd(in: scrollView) {
+                revealRect = caretSegmentRect(fallback: revealRect)
+                frame = clipRect(revealRect)
             }
             let targetY: CGFloat
             if frame.minY < visibleTop {
@@ -489,7 +567,17 @@ extension NativeTextView {
     /// a bistable frame height; steady-state cost here is an enumeration over
     /// already-laid-out fragments.
     func ensureVisibleLayout() {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("text.ensure", started) }
         guard let tlm = textLayoutManager else { return }
+        if configuration.standardMarkdownOnly, let visible = visibleTextContainerBounds() {
+            tlm.ensureLayout(for: visible)
+            if let scroll = enclosingScrollView, scroll.contentView.bounds.minY > 0,
+               scroll.contentView.bounds.maxY >= scrollableContentHeight - 36 {
+                _ = settleStandardScrollableEnd(in: scroll)
+            }
+            return
+        }
         let visBot = visibleRect.maxY
         tlm.enumerateTextLayoutFragments(from: tlm.documentRange.location, options: [.ensuresLayout]) { fragment in
             fragment.layoutFragmentFrame.minY <= visBot

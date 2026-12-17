@@ -52,7 +52,7 @@ extension NativeTextViewCoordinator {
         // ensureLayout IS that one-shot per-document layout.
         didEnsureLayoutForCurrentDocument = true
         if !textView.string.utf8.elementsEqual(displayText.utf8) {
-            textView.string = displayText
+            if !configuration.standardMarkdownOnly { textView.string = displayText }
             parseGeneration &+= 1
         }
         lastSyncedText = text
@@ -72,6 +72,12 @@ extension NativeTextViewCoordinator {
         backtickCensusNeedsRescan = false
         previousBacktickCount = MarkdownDetection.tripleBacktickCount(in: nsDisplay)
         let fullRange = NSRange(location: 0, length: nsDisplay.length)
+        let deferToViewport = configuration.standardMarkdownOnly && fullRange.length >= Self.viewportStylingThreshold
+        if configuration.standardMarkdownOnly {
+            configuration.standardImageRange = nil
+            (textView as? NativeTextView)?.configuration.standardImageRange = nil
+            needsInitialViewportStyling = deferToViewport && !rawMode
+        }
 
         let (baseFont, paragraph) = TextStylingService.makeBaseFontAndStyle(
             fontName: fontName,
@@ -96,8 +102,9 @@ extension NativeTextViewCoordinator {
 
         // Kept for the end-of-rebuild selection replay (see below); raw mode leaves it nil.
         var parsedForReplay: ParsedDocument?
-        if rawMode {
-            // Base attributes only — the source stays verbatim and unstyled.
+        if rawMode || deferToViewport {
+            // Open a large editable source immediately. The same backing
+            // storage is styled incrementally as real source ranges enter view.
             activeTokenIndices = []
             // Raw mode draws no code-block overlays; drop the styled document's
             // tokens so a later no-`parsed` refresh doesn't substring this text
@@ -189,7 +196,7 @@ extension NativeTextViewCoordinator {
             if invalidateLayout {
                 tlm.invalidateLayout(for: tlm.documentRange)
             }
-            tlm.ensureLayout(for: tlm.documentRange)
+            if !configuration.standardMarkdownOnly { tlm.ensureLayout(for: tlm.documentRange) }
         }
 
         // The re-entrant textViewDidChangeSelection was suppressed for this rebuild
@@ -215,6 +222,7 @@ extension NativeTextViewCoordinator {
 
         // Reconcile wide-table overlays after layout settles.
         if let nativeTextView = textView as? NativeTextView {
+            if configuration.standardMarkdownOnly { scheduleStandardImageViewport(in: nativeTextView) }
             nativeTextView.updateWideTableOverlays()
         }
     }
@@ -432,6 +440,8 @@ extension NativeTextViewCoordinator {
     }
 
     func restyleParagraphs(_ paragraphs: [NSRange], in textView: NSTextView) {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("style.scoped", started) }
         if configuration.standardMarkdownOnly, textView.hasMarkedText() {
             (textView as? NativeTextView)?.deferredAppearanceRefresh = true
             return
@@ -467,7 +477,14 @@ extension NativeTextViewCoordinator {
             documentText = textView.string
             parsed = parsedDocument(for: documentText)
         }
-        guard !parsed.tableParagraphRanges.isEmpty else { return [] }
+        let ranges: [NSRange]
+        if configuration.standardMarkdownOnly, documentText.utf16.count >= Self.viewportStylingThreshold {
+            guard let visible = configuration.standardImageRange else { return [] }
+            ranges = parsed.tableParagraphRanges.filter { NSIntersectionRange(visible, $0).length > 0 }
+        } else {
+            ranges = parsed.tableParagraphRanges
+        }
+        guard !ranges.isEmpty else { return [] }
 
         let nsText = documentText as NSString
         activeTokenIndices = activeTokenIndices(
@@ -478,7 +495,7 @@ extension NativeTextViewCoordinator {
         )
         return restyleTextView(
             textView,
-            paragraphCandidates: parsed.tableParagraphRanges,
+            paragraphCandidates: ranges,
             tokens: parsed.tokens,
             classified: parsed.classified,
             blocks: parsed.blocks,

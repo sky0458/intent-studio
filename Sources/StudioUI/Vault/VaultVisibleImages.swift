@@ -27,6 +27,7 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var pending: Set<String> = []
     private var retryViewport = false
+    private var geometry: [String: NSSize] = [:]
     private var unavailable: [String: TimeInterval] = [:]
     @MainActor private weak var editor: NSTextView?
 
@@ -59,8 +60,13 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
                 try? self.vault.markdownAsset(MarkdownReference(href: href, label: link.label, image: true),
                                               demand: self.demand).thumbnail
             }
+            var geometryChanged = false
             if let result {
                 let image = NSImage(cgImage: result, size: NSSize(width: result.width, height: result.height))
+                geometryChanged = self.lock.withLock {
+                    let old = self.geometry.updateValue(image.size, forKey: href) ?? NSSize(width: 1024, height: 576)
+                    return old != image.size
+                }
                 self.cache.setObject(Pixels(image), forKey: href as NSString, cost: result.bytesPerRow * result.height)
             }
             let retry = self.lock.withLock {
@@ -75,12 +81,17 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
                 self.retryViewport = false
                 return retry
             }
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async { [weak self, geometryChanged] in
                 guard let self, let editor = self.editor else { return }
-                MarkdownEditorAccess.refreshLocalImage(href, in: editor, resumeDeferredWork: retry)
+                MarkdownEditorAccess.refreshLocalImage(href, in: editor, provider: self.id,
+                                                       resized: geometryChanged, resumeDeferredWork: retry)
             }
         }
         return nil
+    }
+
+    func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize? {
+        lock.withLock { geometry[link.href] }
     }
 
     func placeholderStatus(for link: MarkdownLinkEvent) -> String {

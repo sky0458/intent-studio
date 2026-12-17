@@ -70,6 +70,16 @@ extension NativeTextViewCoordinator {
         if configuration.standardMarkdownOnly {
             guard !tv.hasMarkedText(), (tv as? NativeTextView)?.compositionIsChanging != true else { return }
             publishStandardSource(tv)
+            if needsInitialViewportStyling, let native = tv as? NativeTextView {
+                // Let the source accept its first edit before the deferred first
+                // styled viewport. The workbench persists this exact input.
+                parseGeneration &+= 1
+                pendingEditCount = 0
+                pendingEditedRange = nil
+                backtickCensusNeedsRescan = true
+                scheduleStandardImageViewport(in: native)
+                return
+            }
         }
         PerfTrace.checkpoint("didIn")
         let completedTextMutation = pendingEditCount == 1
@@ -258,7 +268,15 @@ extension NativeTextViewCoordinator {
         activeTokenIndices = PerfTrace.measure("activeTok") {
             activeTokenIndices(parsed: parsed, selection: safeSelRange, in: fullText, suppressed: !revealsSource(in: tv))
         }
-        filterImageEmbedActiveTokens(parsed: parsed, text: fullText, selectionLocation: safeSelRange.location)
+        if configuration.standardMarkdownOnly {
+            let caretInk = caretColor(at: safeLocation, tokens: tokens, active: activeTokenIndices)
+            if caretInk != resolvedCaretColor {
+                resolvedCaretColor = caretInk
+                if tv.isEditable { tv.insertionPointColor = caretInk }
+            }
+        } else {
+            filterImageEmbedActiveTokens(parsed: parsed, text: fullText, selectionLocation: safeSelRange.location)
+        }
         updateAutocorrectSettings(
             tv,
             caretLocation: safeSelRange.location,
@@ -393,6 +411,10 @@ extension NativeTextViewCoordinator {
             if !isRebuildingDocument, native.window?.firstResponder === native {
                 native.standardHost?.selected?(native.selectedRange())
             }
+            // AppKit reports a selection between shouldChangeText and the
+            // completed mutation. The commit path restyles that final state
+            // anyway; do not parse and compute private picker state mid-edit.
+            if needsInitialViewportStyling || pendingEditCount > 0 { return }
         }
         if configuration.rawSourceMode { return }
         if isWritingToolsActive, !writingToolsEditIsFinal(tv) { return }
@@ -424,7 +446,7 @@ extension NativeTextViewCoordinator {
             onInlineSelectionChange?(nil)
             return
         }
-        PerfTrace.measure("selStates") { updateSelectionStates(tv, nsText: nsText) }
+        if !configuration.standardMarkdownOnly { PerfTrace.measure("selStates") { updateSelectionStates(tv, nsText: nsText) } }
         let selLoc = selRange.location
 
         // Selection change fires BEFORE textDidChange mid-edit: hand the
@@ -619,6 +641,13 @@ extension NativeTextViewCoordinator {
                 restyleTextView(tv, paragraphCandidates: paragraphCandidates, tokens: tokens,
                                 classified: parsed.classified, blocks: parsed.blocks)
             }
+        }
+
+        if configuration.standardMarkdownOnly {
+            previousActiveTokenIndices = activeTokenIndices
+            previousCaretLocation = caretLoc
+            previousSelectedRange = selRange
+            return
         }
 
         // Auto-select content when clicking (mouse) into a rendered (previously inactive) latex or image embed
@@ -848,6 +877,9 @@ extension NativeTextViewCoordinator {
         }
         // Before this edit lands on the stack.
         validateUndoBaseline(textView)
+        if configuration.standardMarkdownOnly, needsInitialViewportStyling {
+            return true
+        }
         // ONE bridge of the pre-edit text — every `textView.string` read is an
         // O(doc) copy of the mutable backing store; this function used to take
         // four of them per keystroke.

@@ -9,22 +9,40 @@
 // Modified for Intent Studio: preserve a TextKit 2 source anchor while resizing.
 import AppKit
 
-final class ClampedScrollView: NSScrollView {
-    private var sourceResizeAnchor: SourceViewportAnchor?
+/// The native vertical scroller can change the clip's width without changing
+/// its enclosing scroll view's frame. Capture before that reflow too.
+final class SourceTrackingClipView: NSClipView {
+    weak var owner: ClampedScrollView?
 
     override func setFrameSize(_ size: NSSize) {
-        let editor = nativeTextView
-        if size != frame.size, editor?.configuration.standardMarkdownOnly == true,
-           contentView.bounds.minY > 2, sourceResizeAnchor == nil {
-            sourceResizeAnchor = editor?.sourceAnchor()
-            DispatchQueue.main.async { [weak self, weak editor] in
-                guard let self else { return }
-                let anchor = self.sourceResizeAnchor
-                self.sourceResizeAnchor = nil
-                if self.nativeTextView === editor { editor?.restoreSourceAnchor(anchor) }
-            }
-        }
+        if size != frame.size { owner?.captureSourceResizeAnchor() }
         super.setFrameSize(size)
+    }
+}
+
+final class ClampedScrollView: NSScrollView {
+    private var sourceResizeAnchor: SourceViewportAnchor?
+    var hasPendingSourceResizeAnchor: Bool { sourceResizeAnchor != nil }
+
+    override func setFrameSize(_ size: NSSize) {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("clip.size", started) }
+        if size != frame.size { captureSourceResizeAnchor() }
+        super.setFrameSize(size)
+    }
+
+    func captureSourceResizeAnchor() {
+        guard let editor = nativeTextView, editor.configuration.standardMarkdownOnly,
+              contentView.bounds.minY > 2, sourceResizeAnchor == nil else { return }
+        sourceResizeAnchor = editor.sourceAnchor()
+    }
+
+    /// Restore only after TextKit knows the final width and the style pass has
+    /// completed. A stand-alone dispatch can run before either.
+    func settleSourceResizeAnchor(for editor: NativeTextView) {
+        guard nativeTextView === editor, !editor.pendingTableWidthChangeUpdate, let anchor = sourceResizeAnchor else { return }
+        sourceResizeAnchor = nil
+        editor.restoreSourceAnchor(anchor)
     }
 
     /// When true, the scroll view has no scrollable range — the editor reports its
@@ -75,15 +93,12 @@ final class ClampedScrollView: NSScrollView {
     }
 
     private var hasUnpropagatedLiveResizeWidth: Bool {
-        guard let container = documentView as? NativeTextViewContainer,
-              let textView = container.textView else {
-            return false
-        }
+        guard let textView = nativeTextView, let documentView else { return false }
         let viewportWidth = contentView.bounds.width
         guard viewportWidth.isFinite, viewportWidth >= 0 else { return false }
-        if container.bounds.width != viewportWidth { return true }
+        if documentView.bounds.width != viewportWidth { return true }
         return textView.configuration.readingWidth == nil
-            && textView.frame.width != container.bounds.width
+            && textView.frame.width != documentView.bounds.width
     }
 
     /// Saved at the start of every live-resize (including spurious one-click resizes triggered by edge-cursor clicks) so the position is restored when the resize ends. Without this, NSScrollView's default top-anchor-during-resize would jolt a bottom-anchored user back up by hundreds of points on a single edge click.
@@ -147,6 +162,7 @@ final class ClampedScrollView: NSScrollView {
 
     override func scrollWheel(with event: NSEvent) {
         // The reader took over; never yank them back to a remembered offset.
+        sourceResizeAnchor = nil
         cancelPendingScrollRestore()
         if fitsContent {
             // No scrollable range — forward to the responder chain so the
@@ -165,7 +181,7 @@ final class ClampedScrollView: NSScrollView {
         super.viewWillStartLiveResize()
         isLiveResizeActive = true
         isAwaitingPostLiveResizeWidthUpdate = false
-        guard !fitsContent else { return }
+        guard !fitsContent, nativeTextView?.configuration.standardMarkdownOnly != true else { return }
         scrollYBeforeLiveResize = contentView.bounds.origin.y
     }
 
@@ -194,7 +210,8 @@ final class ClampedScrollView: NSScrollView {
         // documents can't scroll past their actual content. The document view is
         // always a `NativeTextViewContainer` (header band + text column).
         let container = doc as? NativeTextViewContainer
-        var realHeight = container?.scrollableContentHeight ?? doc.bounds.height
+        let direct = doc as? NativeTextView
+        var realHeight = container?.scrollableContentHeight ?? direct?.scrollableContentHeight ?? doc.bounds.height
         let b = contentView.bounds
 
         // `scrollableContentHeight` comes from a cached TextKit-2 measurement that can
@@ -203,11 +220,11 @@ final class ClampedScrollView: NSScrollView {
         // stale-small height clamps the tick straight back = "scroll doesn't work". When
         // a clamp-back is imminent, force one fresh full-layout re-measure first. This is
         // self-limiting (only at the bottom) and still clamps to the real content height.
-        if let textView = container?.textView,
+        if let textView = direct ?? container?.textView,
            b.origin.y > realHeight - b.height {
             textView.pendingFullLayoutMeasure = true
             textView.recalcOverscroll(for: self)
-            realHeight = container?.scrollableContentHeight ?? doc.bounds.height
+            realHeight = container?.scrollableContentHeight ?? direct?.scrollableContentHeight ?? doc.bounds.height
         }
 
         let maxY = max(minY, realHeight - contentView.bounds.height)

@@ -22,6 +22,7 @@
 //  Auto Layout ignores the bounds origin, so the header clip's constraints carry it.
 //
 
+// Modified for Intent Studio: direct TextKit 2 document view when no container is needed.
 import AppKit
 
 final class NativeTextViewContainer: NSView {
@@ -234,7 +235,7 @@ final class NativeTextViewContainer: NSView {
 extension NSScrollView {
     /// Editor text view inside the container document view.
     var nativeTextView: NativeTextView? {
-        (documentView as? NativeTextViewContainer)?.textView
+        (documentView as? NativeTextView) ?? (documentView as? NativeTextViewContainer)?.textView
     }
 }
 
