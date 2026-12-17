@@ -1,14 +1,13 @@
 # Intent Studio
 
-**Intent Stream V5.0 候选（0.5.0，Build 13）· macOS 14+ · Swift / SwiftUI / AppKit**
+**Intent Studio V5.1 · 多项目工作台候选（0.5.1，Build 14）· macOS 14+**
 
-一条时间轴同时处理多个项目。需求按最后有效修改时间倒序，点卡片就能在原位写 Prompt，不必先进入项目。所有源文件留在所选资源库，不需要模型、联网服务或数据库。
-
-1. **⌘N 新建需求**：在时间轴顶部输入名称，选已有项目或当场新建项目。项目标签和搜索只筛选视图。
-2. **点卡片内编辑**：默认是 Prompt，也可切到同卡片的需求正文。支持实时 Markdown、源码和只读阅读。换卡先保存草稿；「显示 → 外观」有亮色、暗色和跟随系统。
-3. **资料属于需求**：点「资料」，默认最近五份。可粘贴、拖入文件和图片、添加文本、预览或复用项目里已有原件。入池不修改工作稿；拖进编辑器或点「插入到 Prompt」，只增加相对引用。
-4. **工作稿和版本分开**：⌘S 保存工作稿，⌘⇧S 显式保存版本。历史默认最近五个，可分页、复制、与工作稿或另一个已加载版本比较，也可确认后从旧版继续。保存版本记录当时的资料清单，不复制原件、不改历史。阅读、复制和展开历史不改变需求排序。
-5. **找旧需求**：每批五个，可向更早日期滚动，也可搜索项目、需求名、工作稿或材料名。内容搜索限量，不读原件正文。Finder 外部编辑不会被旧工作稿覆盖；有冲突时可先复制待保存内容再重新载入。
+- **拖项目到分屏左边或右边**，各自按时间倒序向上找历史；最新在底部，首批五条。标题可拖动排屏，分隔线拖动宽度或双击均分，关闭分屏不删除项目。点工具栏侧栏图标彻底隐藏或恢复项目导航；⌘⌥0 也可切换，⌘⇧P 查找项目。
+- **⌘N 或项目底部快速记录**。无需填写标题。正文、Prompt 或仅一份资料都可成稿；内容为空不创建文件。已有需求可右键补标题，原文件夹和 Markdown 保持不变。若在「全部项目」视图，入口明确显示写入哪个项目。
+- **同一节点切换上下、左右、标签**，并可拖动区块分隔线、临时最大化。当前需求的正文与 Prompt 使用原生 Markdown 编辑；非焦点节点默认只显示时间、内容及已设置的标题，版本等操作悬停再显示。
+- **⌘⇧L 独立资料库**。全局 / 当前项目 / 当前需求，默认五份；可搜索、继续翻页、导入文件/截图/文本（链接只存文字）或拖入需求的两个编辑区。默认仅在本应用内浮动，可关置顶或手动改为系统级置顶。
+- **⌘S 保存工作稿、⌘⇧S 保存 Prompt 版本**。历史分页、对比、复制、确认恢复和材料清单保留；历史永远只读。查看、复制和滚动不改排序。搜索默认先给近期结果，可继续读取完整正文及历史。
+- 原文件依然留在资源库。Markdown 保持开放格式，本机工作不接模型或联网后端。支持亮、暗、跟随系统。
 
 ## 本机安装候选
 
@@ -16,15 +15,15 @@
 
 ~~~sh
 swift test -j 2
-INTENT_DIST_DIR="$PWD/dist/stream-build-13" ./Scripts/package.sh
-codesign --verify --deep --strict "dist/stream-build-13/Intent Studio.app"
+INTENT_DIST_DIR="$PWD/dist/parallel-build-14" ./Scripts/package.sh
+codesign --verify --deep --strict "dist/parallel-build-14/Intent Studio.app"
 ~~~
 
 手动测试可指定独立合成库，不切换默认库或覆盖现有 App：
 
 ~~~sh
 scratch="$(mktemp -d)"
-app="$PWD/dist/stream-build-13/Intent Studio.app"
+app="$PWD/dist/parallel-build-14/Intent Studio.app"
 "$app/Contents/MacOS/IntentStudio" --vault-example "$scratch/演示库"
 open -n "$app" --args --vault "$scratch/演示库"
 ~~~
@@ -36,6 +35,7 @@ open -n "$app" --args --vault "$scratch/演示库"
 ├── .intent-studio.json             # 项目配置和附件相对目录
 ├── 需求/独立需求/
 │   ├── .intent-id                  # 新需求稳定身份，旧需求无需迁移
+│   ├── .intent-title.json          # 可选标题；不向正文自动填标题
 │   ├── .intent-materials.json      # 可选的资料池成员清单
 │   ├── 需求.md
 │   ├── Prompt.md
@@ -45,16 +45,18 @@ open -n "$app" --args --vault "$scratch/演示库"
 └── 附件/                          # 按需分类，同名不覆盖
 ~~~
 
-文件系统是真相；项目搬家时相对链接仍可用。旧版本缺少资料清单时如实展示，仍可原样读取、比较或复制，不强制迁移。
+资源库根目录另外有 `.intent-studio-originals/<SHA-256>/<分类>/<原文件名>`。新资料按内容在同库内只保留一份；各项目和需求用标准相对链接引用。已有项目附件不移动，跨项目使用这种旧原件仍需要校验与确认导入。移动整个资源库可保留共享链接，单独移动一个项目须同时带上共享原件。资料小窗关闭不删除原件；移除正文链接也不会删除原件。
 
 ## 验收和源码
 
 ~~~sh
-app="$PWD/dist/stream-build-13/Intent Studio.app/Contents/MacOS/IntentStudio"
+app="$PWD/dist/parallel-build-14/Intent Studio.app/Contents/MacOS/IntentStudio"
 ./Scripts/smoke.sh "$app"
 "$app" --intent-stream-native-diagnostics "$(mktemp -d)/stream"
+"$app" --parallel-workspace-native-diagnostics "$(mktemp -d)/parallel" --scale
 ~~~
 
+- [V5.1 多项目工作台与验收](Docs/V5.1-parallel-workspace.md)
 - [V5 设计、边界与验收](Docs/V5-intent-stream.md)
 - [V4.1 富 Markdown](Docs/V4.1-verification.md)、[材料](Docs/V4.1-material-links.md)与[原生外观](Docs/V4.1-liquid-glass-workspace.md)
 - [V4 实机门禁](Docs/V4-verification.md)

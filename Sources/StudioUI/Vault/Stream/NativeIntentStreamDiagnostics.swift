@@ -61,8 +61,8 @@ import SwiftUI
         let window = NSWindow(contentRect: size, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let docs = VaultSession(root: vaultURL, preferences: false, intentStream: true)
-        let stream = IntentStreamModel(docs)
-        let host = NSHostingView(rootView: IntentStreamWindow(stream: stream))
+        let workspace = StreamWorkspace(session: docs)
+        let host = NSHostingView(rootView: IntentStreamWindow(workspace: workspace))
         window.contentView = host
         host.frame = size
         defer { window.close() }
@@ -94,20 +94,26 @@ import SwiftUI
             textEditors(in: host).first { $0.accessibilityIdentifier() == "vault-editor-" + name }
         }
 
-        try await wait("正常打开应用后的五个初始节点") { stream.index.entries.count == 56 && !stream.busy }
+        try await wait("正常打开应用后的五个初始节点") { workspace.index.entries.count == 56 && !workspace.loading && workspace.focused != nil }
+        let stream = try request(workspace.focused, "找不到工作空间")
         report.initialFive = stream.entries.count == 5
         report.allProjects = Set(stream.entries.map(\.demand.project)) == Set([a.project, b.project])
         report.noTextKitOnBrowse = textEditors(in: host).isEmpty && docs.demand == nil && docs.assets.isEmpty
         report.dateNodeCount = stream.rows.filter { if case .day = $0 { true } else { false } }.count
         report.stableSingletons = Set(stream.entries.map(\.id)).count == stream.entries.count
         try require(report.initialFive && report.allProjects && report.noTextKitOnBrowse && report.dateNodeCount >= 2, "初始界面不是跨项目的日期/需求节点")
-        let scroller = try request(scrollViews(in: host).first(where: { $0.documentView != nil }), "找不到时间轴的原生滚动容器")
+        do { try await wait("新时间轴初始定位到最新") { stream.viewport.ready && stream.viewport.atLatest } }
+        catch { throw VaultError.damaged("新时间轴初始定位：\(stream.viewport.diagnostics)") }
+        let scroller = try request(stream.viewport.scrollView, "找不到时间轴的原生滚动容器")
         let end = max(1, (scroller.documentView?.bounds.height ?? 0) - scroller.contentView.bounds.height)
-        let target = scroller.documentView?.isFlipped == true ? end : 0
+        let target = scroller.documentView?.isFlipped == true ? CGFloat(0) : end
         let before = scroller.contentView.bounds.minY
         scroller.contentView.scroll(to: NSPoint(x: 0, y: target))
         scroller.reflectScrolledClipView(scroller.contentView)
-        try await wait("真实视口进入分页哨兵 coordinates \(before)→\(scroller.contentView.bounds.minY) / \(end)") { stream.entries.count >= 10 }
+        do { try await wait("真实视口进入分页哨兵") { stream.entries.count >= 10 } }
+        catch {
+            throw VaultError.damaged("V5 实际裁剪区从 \(before) 滚到 \(target) 后未载入旧页；\(stream.viewport.diagnostics)")
+        }
         report.viewportPaging = true
         var amount = stream.entries.count
         while stream.next != nil { stream.loadMore(); amount = max(amount, stream.entries.count) }
@@ -201,7 +207,7 @@ import SwiftUI
         try require(report.stableSingletons && report.visibleRowBudget && report.viewportPaging && report.scrollRestored && report.savesBeforeSwitch &&
                     report.sharedPoolIsolated && report.originalImageBytes && report.historyReadOnly &&
                     report.copiedOriginalVersion && report.restoresOnlyWorkingDraft && report.lookupDoesNotPromote &&
-                    report.immutableMaterialList && report.exactVersionComparison && report.versionPager && report.maximumMaterializedEditors == 1, "共享资料、历史或长滚动门禁")
+                    report.immutableMaterialList && report.exactVersionComparison && report.versionPager && report.maximumMaterializedEditors == 2, "共享资料、历史或长滚动门禁")
         let json = JSONEncoder()
         json.outputFormatting = [.prettyPrinted, .sortedKeys]
         let output = root.appending(path: "intent-stream-native.json")

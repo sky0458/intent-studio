@@ -14,7 +14,7 @@ public struct VaultDemand: Identifiable, Equatable, Hashable, Sendable {
     public init(project: String, name: String) { self.project = project; self.name = name }
 }
 
-public enum VaultDocument: String, CaseIterable, Identifiable, Sendable {
+public enum VaultDocument: String, CaseIterable, Identifiable, Codable, Sendable {
     case requirement, prompt
     public var id: Self { self }
     public var title: String { self == .requirement ? "需求正文" : "Prompt" }
@@ -240,6 +240,13 @@ public final class VaultStore: Sendable {
             let folder = try Self.demandFolder(demand, in: root)
             guard try folder.node(Self.versionFolder) != nil else { return [] }
             return try Self.versions(folder.directory(Self.versionFolder))
+        }
+    }
+
+    public func streamVersionExcerpt(_ version: PromptVersion, of demand: VaultDemand, maximum: Int) throws -> String {
+        try atRoot { root in
+            let folder = try Self.demandFolder(demand, in: root).directory(Self.versionFolder).directory(version.directory)
+            return String(decoding: try folder.prefix(VaultDocument.prompt.filename, upTo: min(65_536, max(1, maximum))), as: UTF8.self)
         }
     }
 

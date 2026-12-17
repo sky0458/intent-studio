@@ -5,6 +5,7 @@ import StudioUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var session: VaultSession?
+    var stream: StreamWorkspace?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -17,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.runModal()
                 return .terminateCancel
             }
-            try session.flush()
+            if let stream { try stream.saveBeforeClosing() } else { try session.flush() }
             return .terminateNow
         } catch {
             let alert = NSAlert(error: error)
@@ -48,6 +49,7 @@ struct IntentStudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @Environment(\.openWindow) private var openWindow
     private let workspace: VaultSession
+    private let stream: StreamWorkspace
     @State private var theme = ThemeManager()
 
     init() {
@@ -56,13 +58,16 @@ struct IntentStudioApp: App {
         if let index = args.firstIndex(of: "--vault"), args.indices.contains(index + 1) {
             root = URL(filePath: args[index + 1], directoryHint: .isDirectory)
         } else { root = nil }
-        workspace = VaultSession(root: root, preferences: root == nil, intentStream: true)
+        let session = VaultSession(root: root, preferences: root == nil, intentStream: true)
+        workspace = session
+        stream = StreamWorkspace(session: session)
     }
 
     var body: some Scene {
         Window("Intent Studio", id: "studio") {
-            IntentStreamWindow(session: workspace, theme: theme).onAppear {
+            IntentStreamWindow(workspace: stream, theme: theme).onAppear {
                 delegate.session = workspace
+                delegate.stream = stream
                 theme.applyToApplication()
             }
         }.defaultSize(width: 1100, height: 735).windowResizability(.contentMinSize)

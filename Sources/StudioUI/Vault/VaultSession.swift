@@ -47,11 +47,14 @@ public final class VaultSession {
     let usesIntentStream: Bool
     let streamEditorKey = "intent-stream-editor:" + UUID().uuidString
     private(set) var streamRevision = 0
+    private(set) var streamMaterialRevision = 0
     private(set) var streamMaterialShelf = false
     private(set) var streamMaterialLoading = false
     @ObservationIgnored private var streamMaterialsTask: Task<Void, Never>?
     @ObservationIgnored private var streamPinnedReference: String?
     @ObservationIgnored private var streamLibraryGeneration = UUID()
+    @ObservationIgnored private var parallelEditors = false
+    @ObservationIgnored private var initialStreamScroll: [VaultDocument: Double] = [:]
     @ObservationIgnored private var streamDocumentIdentities: [VaultDemand: String] = [:]
 
     private(set) var store: VaultStore?
@@ -439,6 +442,7 @@ public final class VaultSession {
         requirementBuffer = nil
         promptBuffer = nil
         nativeSelections.removeAll()
+        initialStreamScroll.removeAll()
         materialEditors.removeAll()
         materialInsertTask?.cancel(); materialInsertTask = nil
         materialCopyTask?.cancel(); materialCopyTask = nil
@@ -549,8 +553,10 @@ public final class VaultSession {
         guard let shown = buffer(part).baseline else { throw VaultError.missingLibrary }
         let captured = selectionID
         do {
+            let shared = parallelEditors
             let value = try await Task.detached {
-                try store.paste(items, at: range, into: demand, document: part, expecting: shown, replacingReference: replacing)
+                try store.paste(items, at: range, into: demand, document: part, expecting: shown, replacingReference: replacing,
+                                workspaceOriginals: shared)
             }.value
             guard self.store === store, selectionID == captured else { return }
             applyAttachment(value, previous: shown, to: part)
@@ -649,7 +655,11 @@ public final class VaultSession {
     func openMarkdown(_ reference: MarkdownReference, selection: UUID) {
         guard selection == selectionID, let demand, let store, progress == nil else { return }
         perform {
-            let original = try store.attachmentInfo(reference, demand: demand)
+            try Self.openOriginal(try store.attachmentInfo(reference, demand: demand))
+        }
+    }
+
+    static func openOriginal(_ original: AttachmentInfo) throws {
             let url = original.url
             // A code file is opened for editing, not handed to a possibly
             // executable/default script association (such as Python Launcher).
@@ -670,7 +680,6 @@ public final class VaultSession {
                 throw VaultError.unsupported("不直接打开可执行附件，请在 Finder 检查原件")
             }
             if !NSWorkspace.shared.open(url) { throw VaultError.unsupported("没有可用的应用打开此文件") }
-        }
     }
 
     func revealMarkdown(_ reference: MarkdownReference, selection: UUID) {
@@ -738,7 +747,7 @@ extension VaultSession {
         materialEditors[part]?.removeAll { $0.view == nil || $0.view === view }
     }
 
-    private func materialEditor(in part: VaultDocument, selection: UUID) -> NSTextView? {
+    func materialEditor(in part: VaultDocument, selection: UUID) -> NSTextView? {
         guard mayInsertMaterials(into: part, selection: selection), let views = materialEditors[part] else { return nil }
         // During an identity swap SwiftUI can mount two views for the same
         // document and dismantle the newer one after it has rendered a sizing
@@ -754,7 +763,8 @@ extension VaultSession {
 
     @discardableResult
     func insertMaterials(_ assets: [VaultAttachment], into part: VaultDocument, selection: UUID,
-                         landing requested: MarkdownReferenceLanding? = nil) -> Bool {
+                         landing requested: MarkdownReferenceLanding? = nil,
+                         expecting identities: [AttachmentContentID]? = nil) -> Bool {
         guard mayInsertMaterials(into: part, selection: selection), let store, let demand else {
             if selectionID == selection { notify("目标不可编辑，未插入材料。") }; return false
         }
@@ -775,10 +785,13 @@ extension VaultSession {
         materialInsertTask?.cancel()
         materialInsertTask = Task { [weak self] in
             let work = Task.detached(priority: .userInitiated) {
-                for asset in assets {
+                guard identities == nil || identities?.count == assets.count else { throw VaultError.missing }
+                for (offset, asset) in assets.enumerated() {
                     try Task.checkCancellation()
                     let verified = try store.attachmentInfo(asset.materialReference, demand: demand)
-                    guard verified.attachment == asset else { throw VaultError.missing }
+                    guard verified.attachment == asset, identities == nil || identities?[offset] == verified.contentID else {
+                        throw VaultError.invalid("资料在拖放期间已更改，请刷新后重试。")
+                    }
                 }
                 let disk = try store.read(part, of: demand)
                 guard disk == snapshot.baseline || disk.value.utf8.elementsEqual(snapshot.text.utf8) else {
@@ -834,7 +847,8 @@ extension VaultSession {
             notify("材料剪贴板已失效，请重新复制。")
             return true
         }
-        guard ticket.vault.root == store.root, ticket.demand.project == demand.project else {
+        let shared = ticket.references.allSatisfy { VaultMarkdownPath.referenceID($0.href)?.hasPrefix("../.intent-studio-originals/") == true }
+        guard ticket.vault.root == store.root, ticket.demand.project == demand.project || shared else {
             guard let ids = ticket.identities, ids.count == ticket.references.count,
                   let landing = MarkdownEditorAccess.referenceLanding(in: editor, at: NSMaxRange(range), block: true),
                   buffer(part).text.utf8.elementsEqual(editor.string.utf8) else {
@@ -1010,6 +1024,55 @@ extension VaultSession {
         tree = projects.map { .init(project: $0, demands: []) }
     }
 
+    var streamPreferenceStore: UserDefaults? { defaults }
+
+    func enableParallelEditors() { parallelEditors = true }
+
+    func streamParkingKey(_ part: VaultDocument) -> String {
+        parallelEditors ? streamEditorKey + ":" + part.rawValue : streamEditorKey
+    }
+
+    func currentStreamModes() -> [VaultDocument: VaultEditorMode] { modes }
+
+    func applyStreamModes(_ values: [VaultDocument: VaultEditorMode]) {
+        for part in VaultDocument.allCases { modes[part] = values[part] ?? .live }
+    }
+
+    func streamReaders() -> [VaultDocument: StreamEditorBookmark] {
+        Dictionary(uniqueKeysWithValues: VaultDocument.allCases.map { part in
+            let caret = buffer(part).caret
+            let native = materialEditors[part]?.last?.view
+            let scroll = native?.enclosingScrollView?.contentView.bounds.minY
+            return (part, .init(location: caret.location, length: caret.length, scroll: scroll.map { Double($0) }))
+        })
+    }
+
+    func restoreStreamReaders(_ values: [VaultDocument: StreamEditorBookmark]) {
+        for (part, value) in values where value.location >= 0 && value.length >= 0 {
+            let total = buffer(part).text.utf16.count
+            let loc = min(total, value.location)
+            requestCaret(NSRange(location: loc, length: min(total - loc, value.length)), in: part)
+            if let y = value.scroll, y.isFinite, y >= 0 { initialStreamScroll[part] = y }
+        }
+    }
+
+    func applyStreamScroll(_ part: VaultDocument, view: NSTextView, selection: UUID) {
+        guard let y = initialStreamScroll.removeValue(forKey: part), view.window != nil || view.superview != nil else { return }
+        Task { @MainActor [weak self, weak view] in
+            for _ in 0..<15 {
+                guard let self, self.selectionID == selection, let view else { return }
+                if let scroll = view.enclosingScrollView, let doc = scroll.documentView,
+                   doc.bounds.height > scroll.contentView.bounds.height || y < 1 {
+                    let clip = scroll.contentView
+                    clip.scroll(to: clip.constrainBoundsRect(.init(x: clip.bounds.minX, y: y, width: clip.bounds.width, height: clip.bounds.height)).origin)
+                    scroll.reflectScrolledClipView(clip)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+    }
+
     func prepareToLeaveStream() throws {
         try ensureIdle()
         if materialEditors.values.flatMap({ $0 }).contains(where: { $0.view?.hasMarkedText() == true }) {
@@ -1156,7 +1219,7 @@ extension VaultSession {
         let work = Task.detached(priority: .userInitiated) { try store.importStreamMaterials(items, into: demand) }
         let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         guard !Task.isCancelled, selection == selectionID else { return }
-        if before != (try? store.streamEntry(for: demand).modified) { streamRevision &+= 1 }
+        if before != (try? store.streamEntry(for: demand).modified) { streamRevision &+= 1; streamMaterialRevision &+= 1 }
         notify("已入池 \(result.count) 项，未改动工作稿")
     }
 
@@ -1171,7 +1234,7 @@ extension VaultSession {
         guard !assets.isEmpty else { return }
         let worker = Task.detached(priority: .userInitiated) { try store.includeStreamMaterials(assets, in: item) }
         let count = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-        if count > 0, self.store === store, demand == item { streamRevision &+= 1 }
+        if count > 0, self.store === store, demand == item { streamRevision &+= 1; streamMaterialRevision &+= 1 }
     }
 
     func materialPreviewContext(_ state: MaterialPreviewState) -> AttachmentPreviewContext? {

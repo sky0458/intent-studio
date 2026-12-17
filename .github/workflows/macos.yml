@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace, feat/v5-intent-stream]
+    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace, feat/v5-intent-stream, feat/v5.1-parallel-workspace]
   pull_request:
   workflow_dispatch:
 
@@ -100,7 +100,7 @@ jobs:
           print("PASS: appearance propagated in two native windows without resetting the editors or originals")
           print("Offscreen effective-appearance samples (ms; not display latency):", samples)
           PY
-      - name: Verify the V5 intent stream application scene and one native editor
+      - name: Verify the V5 intent stream, history and the bounded editor pair
         run: |
           "$INTENT_TEST_BINARY" --intent-stream-native-diagnostics "$RUNNER_TEMP/intent-stream"
           python3 - "$RUNNER_TEMP/intent-stream/intent-stream-native.json" <<'PY'
@@ -112,6 +112,26 @@ jobs:
                   "copiedOriginalVersion", "restoresOnlyWorkingDraft", "lookupDoesNotPromote",
                   "immutableMaterialList", "exactVersionComparison", "versionPager")
           assert all(report[k] for k in keys), report
-          assert report["maximumMaterializedEditors"] == 1 and report["dateNodeCount"] >= 2, report
+          assert report["maximumMaterializedEditors"] == 2 and report["dateNodeCount"] >= 2, report
           print("PASS: V5 time stream, bounded paging, native reuse, cross-project drafts and immutable Prompt history")
+          PY
+      - name: Verify the six-lane parallel workspace using on-disk fixtures
+        run: |
+          "$INTENT_TEST_BINARY" --parallel-workspace-native-diagnostics "$RUNNER_TEMP/parallel-native" --scale
+          python3 - "$RUNNER_TEMP/parallel-native/parallel-workspace-native.json" <<'PY'
+          import json, math, sys
+          data = json.load(open(sys.argv[1]))
+          keys = ("allAtBottom", "defaultFive", "olderAppeared", "noJumpOnNewItem", "independentScroll",
+                  "oneNativePair", "layoutPreservesEditors", "viewAndProjectOrderRestored", "restoresLaneSelection",
+                  "draftAfterSwitch", "archivedViewOnly", "zeroEmptyDrafts", "firstAttachmentValid",
+                  "sameSharedOriginal", "independentScopes", "nativeTargetInsert", "staleDropRejected",
+                  "historyAndDraftSeparate", "immutableSharedSnapshot")
+          assert all(data[key] for key in keys), data
+          assert data["projects"] == 100 and data["demands"] == 10000 and data["lanes"] == 6, data
+          assert 0 <= data["prependErrorPoints"] < 2 and len(data["pageMS"]) == 120, data
+          samples = sorted(data["pageMS"])
+          assert all(math.isfinite(v) and 0 <= v < 50 for v in samples), samples
+          print("PASS: 100 projects / 10,000 intents / 6 AppKit lanes")
+          print("Native anchor error (points):", data["prependErrorPoints"], "Filesystem catalog (ms):", data["indexMS"])
+          print("In-memory project cursor P95 (ms, not screen latency):", samples[math.ceil(len(samples) * .95)-1])
           PY

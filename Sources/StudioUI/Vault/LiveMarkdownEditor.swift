@@ -116,7 +116,7 @@ private struct AttachmentEditorSurface: View {
                 session.edit(source, in: part)
             }),
             configuration: config, fontName: NSFont.systemFont(ofSize: 14).fontName, fontSize: 14,
-            documentId: id, parkingKey: session.usesIntentStream ? session.streamEditorKey : nil, isEditable: mode != .reading && session.importing != part,
+            documentId: id, parkingKey: session.usesIntentStream ? session.streamParkingKey(part) : nil, isEditable: mode != .reading && session.importing != part,
             fileDrop: EditorFileDrop(action: { _, _ in mode == .reading ? .refuse : .insert },
                                      markdown: { _ in nil }, handOff: { _ in })
         )
@@ -126,10 +126,14 @@ private struct AttachmentEditorSurface: View {
         host.mounted = { view in
             interactions.mount(view)
             if saved == nil || session.usesIntentStream { session.mountMaterialEditor(view, in: part, selection: selection) }
+            if saved == nil && session.usesIntentStream { session.applyStreamScroll(part, view: view, selection: selection) }
         }
         host.objects = interactions.routing()
         if saved == nil || session.usesIntentStream {
             host.unmounted = { session.unmountMaterialEditor($0, in: part, selection: selection) }
+        }
+        host.focused = { focus in
+            if focus, selection == session.selectionID { session.focus(part) }
         }
         if saved == nil {
             if !session.usesIntentStream || buffer.explicitCaret {
@@ -139,9 +143,6 @@ private struct AttachmentEditorSurface: View {
             host.focusSerial = session.requestedEditorFocus == part ? session.editorRevealSerial : 0
             host.selected = { range in
                 if selection == session.selectionID { session.setCaret(range, in: part) }
-            }
-            host.focused = { focus in
-                if focus, selection == session.selectionID { session.focus(part) }
             }
             host.paste = { pasteboard, range in
                 guard selection == session.selectionID else { return false }
@@ -173,9 +174,17 @@ private struct AttachmentEditorSurface: View {
         host.dropReference = MarkdownReferenceDrop(type: AttachmentClipboard.materialDragType,
             prefersBlock: { sender in
                 guard saved == nil else { return nil }
+                if let workspace = WorkspaceMaterialDrag.recognize(sender.draggingPasteboard), session.store === workspace.vault,
+                   session.mayInsertMaterials(into: part, selection: selection) {
+                    return MaterialLinkEdit.prefersBlock(workspace.assets)
+                }
                 return materialDrag(sender, into: part, selection: selection).map { MaterialLinkEdit.prefersBlock($0.assets) }
             }, perform: { sender, landing in
-                guard saved == nil, let payload = materialDrag(sender, into: part, selection: selection) else { return false }
+                guard saved == nil else { return false }
+                if let workspace = WorkspaceMaterialDrag.recognize(sender.draggingPasteboard) {
+                    return workspace.apply(into: session, part: part, selection: selection, landing: landing)
+                }
+                guard let payload = materialDrag(sender, into: part, selection: selection) else { return false }
                 return session.insertMaterials(payload.assets, into: part, selection: selection, landing: landing)
             })
         view.standardHost = host

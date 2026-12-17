@@ -71,10 +71,9 @@ extension VaultStore {
     }
 
     public func attachmentURL(_ asset: VaultAttachment, project: String) throws -> URL {
-        try atRoot { root in
-            let path = try Self.verifyAttachment(asset, project: project, in: root)
-            return rootURL(for: project, components: path + [asset.group.rawValue, asset.filename])
-        }
+        try revealMarkdownAsset(.init(href: asset.markdownHref, label: asset.filename, image: asset.group == .images),
+                                demand: .init(project: project, name: ""))
+
     }
 
     /// Insert a verified existing link. It shares the asset, and never copies bytes or creates a snapshot.
@@ -93,6 +92,10 @@ extension VaultStore {
     private static func verifyAttachment(_ asset: VaultAttachment, project: String,
                                          in root: VaultDirectory) throws -> [String] {
         let directory = try projectFolder(project, in: root)
+        if let shared = SharedMaterialPath(id: asset.id), shared.asset == asset {
+            _ = try root.directory(shared.parent).reader(asset.filename)
+            return shared.parent
+        }
         guard VaultDirectory.isComponent(asset.filename),
               let path = try Self.approvedAttachmentRoots(in: directory).first(where: {
                   Self.attachment(asset.group, path: $0, name: asset.filename) == asset
@@ -105,7 +108,7 @@ extension VaultStore {
 
     public func paste(_ items: [VaultImport], at selection: NSRange, into demand: VaultDemand,
                       document: VaultDocument = .requirement, expecting previous: VaultText,
-                      replacingReference: Bool = false) throws -> VaultPaste {
+                      replacingReference: Bool = false, workspaceOriginals: Bool = false) throws -> VaultPaste {
         guard !items.isEmpty else { throw VaultError.unsupported("没有可粘贴的图片或文件") }
         return try atRoot(writing: true) { root in
             let project = try Self.projectFolder(demand.project, in: root)
@@ -115,6 +118,11 @@ extension VaultStore {
             // Validate the text selection before touching any local originals.
             guard Range(selection, in: actual.value) != nil else {
                 throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
+            }
+            if workspaceOriginals {
+                let assets = try Self.saveWorkspaceMaterials(items, in: root)
+                return try Self.insertLinks(assets, at: selection, to: document, folder: room, actual: actual,
+                                            replacingReference: replacingReference)
             }
             return try Self.withImportedOriginals(items, project: project) { assets in
                 try Self.insertLinks(assets, at: selection, to: document, folder: room, actual: actual,
@@ -131,7 +139,7 @@ extension VaultStore {
             let project = try Self.projectFolder(demand.project, in: root)
             let room = try Self.demandFolder(demand, in: root)
             return try Self.withImportedOriginals(items, project: project, byteBudget: 512 * 1024 * 1024) { assets in
-                _ = try Self.recordStreamMaterials(assets, demandFolder: room, project: project)
+                _ = try Self.recordStreamMaterials(assets, demandFolder: room, project: project, root: root)
                 return assets
             }
         }
@@ -209,7 +217,7 @@ extension VaultStore {
                           editRange: selection, insertion: insertion)
     }
 
-    private enum Source {
+    enum Source {
         case file(FileHandle, CopyStamp), bytes(Data)
         var size: Int64 {
             switch self {
@@ -219,7 +227,7 @@ extension VaultStore {
         }
     }
 
-    private static func input(_ value: VaultImport) throws -> (VaultAttachmentGroup, String, Source) {
+    static func input(_ value: VaultImport) throws -> (VaultAttachmentGroup, String, Source) {
         switch value {
         case .file(let url):
             let name = try VaultPaths.name(url.lastPathComponent)
@@ -285,13 +293,13 @@ extension VaultStore {
         }
     }
 
-    private struct CopyStamp: Equatable {
+    struct CopyStamp: Equatable {
         let size: Int64
         let seconds: Int
         let nanos: Int
     }
 
-    private static func stamp(_ handle: FileHandle) throws -> CopyStamp {
+    static func stamp(_ handle: FileHandle) throws -> CopyStamp {
         var state = stat()
         guard fstat(handle.fileDescriptor, &state) == 0 else { throw VaultError.system("检查附件原件", errno) }
         return CopyStamp(size: state.st_size, seconds: state.st_mtimespec.tv_sec, nanos: state.st_mtimespec.tv_nsec)

@@ -23,20 +23,20 @@ struct StreamSearchResult: Sendable {
 
 enum StreamSearch {
     static func headerMatches(_ entry: VaultStreamEntry, query: String) -> Bool {
-        entry.demand.name.localizedStandardContains(query) || entry.demand.project.localizedStandardContains(query)
+        (entry.title?.localizedStandardContains(query) ?? false) || entry.demand.project.localizedStandardContains(query)
     }
 
     /// Search is an explicit, cancellable pass, never part of boot, sorting
     /// or typing a Prompt. Originals and historical bodies are not read.
-    static func find(_ query: String, index: VaultStreamIndex, project: String?, vault: VaultStore) throws -> StreamSearchResult {
+    static func find(_ query: String, index: VaultStreamIndex, project: String?, vault: VaultStore,
+                     full: Bool = false) throws -> StreamSearchResult {
         var ids = Set<String>()
         var tried = 0
         var limited = false
-        for entry in index.entries {
+        for entry in index.inProject(project) {
             try Task.checkCancellation()
-            guard project == nil || entry.demand.project == project else { continue }
             if headerMatches(entry, query: query) { ids.insert(entry.id); continue }
-            guard tried < 200 else { limited = true; continue }
+            guard full || tried < 200 else { limited = true; continue }
             tried += 1
             let paths = (try? vault.streamMaterialPaths(of: entry.demand)) ?? []
             if paths.contains(where: { ($0 as NSString).lastPathComponent.localizedStandardContains(query) }) {
@@ -44,15 +44,34 @@ enum StreamSearch {
             }
             for part in [VaultDocument.prompt, .requirement] {
                 try Task.checkCancellation()
-                let excerpt = try? vault.streamExcerpt(part, of: entry.demand, maximum: 24_577)
+                let excerpt = full ? (try? vault.read(part, of: entry.demand).value) : (try? vault.streamExcerpt(part, of: entry.demand, maximum: 24_577))
                 guard let excerpt else { continue }
-                let bounded = String(decoding: excerpt.utf8.prefix(24_576), as: UTF8.self)
-                if excerpt.utf8.count > 24_576 { limited = true }
+                let bounded = full ? excerpt : String(decoding: excerpt.utf8.prefix(24_576), as: UTF8.self)
+                if !full, excerpt.utf8.count > 24_576 { limited = true }
                 if bounded.localizedStandardContains(query) ||
                     StreamReferences.from([bounded]).contains(where: { ($0 as NSString).lastPathComponent.localizedStandardContains(query) }) {
                     ids.insert(entry.id)
                     break
                 }
+            }
+            if !ids.contains(entry.id) {
+                var cursor: Int?
+                repeat {
+                    let page = try? vault.streamVersionPage(of: entry.demand, before: cursor, limit: full ? 20 : 5)
+                    for version in page?.rows ?? [] {
+                        try Task.checkCancellation()
+                        let text = full ? (try? vault.readPromptVersion(version, of: entry.demand).value)
+                            : (try? vault.streamVersionExcerpt(version, of: entry.demand, maximum: 24_577))
+                        if !full, (text?.utf8.count ?? 0) > 24_576 { limited = true }
+                        if version.materials?.contains(where: { $0.filename.localizedStandardContains(query) }) == true ||
+                            text?.localizedStandardContains(query) == true {
+                            ids.insert(entry.id)
+                            break
+                        }
+                    }
+                    cursor = page?.next
+                    if !full, cursor != nil { limited = true }
+                } while full && cursor != nil && !ids.contains(entry.id)
             }
         }
         return .init(ids: ids, limited: limited)
@@ -81,10 +100,18 @@ enum StreamRow: Identifiable {
     }
 }
 
+struct StreamExcerpt: Sendable, Equatable {
+    var requirement = ""
+    var prompt = ""
+    subscript(part: VaultDocument) -> String { part == .requirement ? requirement : prompt }
+}
+
 actor StreamExcerptReader {
-    func read(in vault: VaultStore, demand: VaultDemand) -> String? {
+    func read(in vault: VaultStore, demand: VaultDemand) -> StreamExcerpt? {
         guard !Task.isCancelled else { return nil }
-        return try? vault.streamExcerpt(.prompt, of: demand)
+        let body = (try? vault.streamExcerpt(.requirement, of: demand, maximum: 1800)) ?? ""
+        let prompt = (try? vault.streamExcerpt(.prompt, of: demand, maximum: 1800)) ?? ""
+        return .init(requirement: body, prompt: prompt)
     }
 }
 

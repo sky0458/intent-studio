@@ -32,12 +32,18 @@ public enum VaultMarkdownPath {
         guard raw.count >= 5, raw.count <= 16, raw[0] == "..", raw[1] == "..", !href.contains("?"), !href.contains("#") else {
             throw VaultError.unsupported("只预览项目内附件链接")
         }
-        return try raw.dropFirst(2).map { piece in
+        let parts = try raw.dropFirst(2).enumerated().map { offset, piece in
+            if offset == 0, piece == ".." { return ".." }
+            if offset == 1, raw[2] == "..", piece == SharedMaterialPath.folder { return piece }
             guard let decoded = piece.removingPercentEncoding, try VaultPaths.name(decoded) == decoded else {
                 throw VaultError.unsupported("不安全的附件相对路径")
             }
             return decoded
         }
+        guard parts.first != ".." || SharedMaterialPath(id: parts.joined(separator: "/")) != nil else {
+            throw VaultError.unsupported("链接不在资料库批准的共享附件目录")
+        }
+        return parts
     }
 }
 
@@ -66,7 +72,14 @@ extension VaultStore {
         let path = try VaultMarkdownPath.components(reference.href)
         let source = try openMarkdownAttachment(path, demand: demand)
         defer { try? source.file.close() }
-        return path.reduce(root.appending(path: demand.project, directoryHint: .isDirectory)) { $0.appending(path: $1) }
+        return markdownAssetURL(path, project: demand.project)
+    }
+
+    func markdownAssetURL(_ path: [String], project: String) -> URL {
+        if let shared = SharedMaterialPath(id: path.joined(separator: "/")) {
+            return (shared.parent + [shared.asset.filename]).reduce(root) { $0.appending(path: $1) }
+        }
+        return path.reduce(root.appending(path: project, directoryHint: .isDirectory)) { $0.appending(path: $1) }
     }
 
     func openMarkdownAttachment(_ path: [String], demand: VaultDemand) throws -> (asset: VaultAttachment, file: FileHandle) {
@@ -75,6 +88,9 @@ extension VaultStore {
         let relative = Array(path.dropLast(2))
         return try atRoot { root in
             let project = try Self.projectFolder(demand.project, in: root)
+            if let shared = SharedMaterialPath(id: path.joined(separator: "/")) {
+                return (shared.asset, try root.directory(shared.parent).reader(shared.asset.filename))
+            }
             guard try Self.approvedAttachmentRoots(in: project).contains(relative) else {
                 throw VaultError.unsupported("链接不在项目批准的附件目录")
             }

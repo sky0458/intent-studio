@@ -35,6 +35,12 @@ public struct AttachmentContentID: Hashable, Sendable {
     let modifiedNanoseconds: Int
     let changedSeconds: Int
     let changedNanoseconds: Int
+
+    init(_ details: stat) {
+        device = details.st_dev; inode = details.st_ino; size = details.st_size
+        modifiedSeconds = details.st_mtimespec.tv_sec; modifiedNanoseconds = details.st_mtimespec.tv_nsec
+        changedSeconds = details.st_ctimespec.tv_sec; changedNanoseconds = details.st_ctimespec.tv_nsec
+    }
 }
 
 public struct AttachmentInfo: Sendable {
@@ -60,12 +66,9 @@ extension VaultStore {
         defer { try? opened.file.close() }
         var details = stat()
         guard fstat(opened.file.fileDescriptor, &details) == 0, details.st_size >= 0 else { throw VaultError.missing }
-        let url = path.reduce(root.appending(path: demand.project, directoryHint: .isDirectory)) { $0.appending(path: $1) }
+        let url = markdownAssetURL(path, project: demand.project)
         let info = AttachmentInfo(attachment: opened.asset, kind: AttachmentPreviewKind(filename: opened.asset.filename,
-                                    group: opened.asset.group), bytes: details.st_size, contentID: .init(
-                                        device: details.st_dev, inode: details.st_ino, size: details.st_size,
-                                        modifiedSeconds: details.st_mtimespec.tv_sec, modifiedNanoseconds: details.st_mtimespec.tv_nsec,
-                                        changedSeconds: details.st_ctimespec.tv_sec, changedNanoseconds: details.st_ctimespec.tv_nsec), url: url)
+                                    group: opened.asset.group), bytes: details.st_size, contentID: .init(details), url: url)
         return try receive(opened.file, info)
     }
 

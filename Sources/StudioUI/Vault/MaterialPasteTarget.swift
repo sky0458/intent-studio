@@ -8,13 +8,14 @@ final class MaterialPasteView: NSView {
     var acceptReference: (NSPasteboard) -> Bool = { _ in false }
     var accepted: ([VaultImport]) -> Void = { _ in }
     var isPasteEnabled = true
-    var acceptsFileDrops = false {
-        didSet {
-            if acceptsFileDrops != oldValue {
-                if acceptsFileDrops { registerForDraggedTypes([.fileURL, .png, .tiff]) }
-                else { unregisterDraggedTypes() }
-            }
-        }
+    var acceptsFileDrops = false { didSet { if acceptsFileDrops != oldValue { registerDrops() } } }
+    var acceptsText = false { didSet { if acceptsText != oldValue { registerDrops() } } }
+    private let urlType = NSPasteboard.PasteboardType("public.url")
+
+    private func registerDrops() {
+        var types: [NSPasteboard.PasteboardType] = [.fileURL, .png, .tiff]
+        if acceptsText { types += [.string, urlType] }
+        if acceptsFileDrops { registerForDraggedTypes(types) } else { unregisterDraggedTypes() }
     }
     private var monitor: Any?
     private let host = NSHostingView(rootView: AnyView(EmptyView()))
@@ -59,10 +60,12 @@ final class MaterialPasteView: NSView {
 
     @discardableResult
     func accept(_ pasteboard: NSPasteboard) -> Bool {
+        guard isPasteEnabled else { return false }
         if acceptReference(pasteboard) { return true }
-        guard isPasteEnabled, let imports = VaultPasteboard.attachments(from: pasteboard) else { return false }
-        accepted(imports)
-        return true
+        if let imports = VaultPasteboard.attachments(from: pasteboard) { accepted(imports); return true }
+        if acceptsText, let text = pasteboard.string(forType: .string) ?? pasteboard.string(forType: urlType),
+           !text.trimmed.isEmpty { accepted([.text(text)]); return true }
+        return false
     }
 
     @objc func paste(_ sender: Any?) { _ = accept(.general) }
@@ -77,15 +80,15 @@ final class MaterialPasteView: NSView {
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         guard acceptsFileDrops, isPasteEnabled,
-              sender.draggingPasteboard.availableType(from: [AttachmentClipboard.materialDragType, AttachmentClipboard.privateType]) == nil,
-              sender.draggingPasteboard.availableType(from: [.fileURL, .png, .tiff]) != nil else { return [] }
-        return .copy
+              sender.draggingPasteboard.availableType(from: [AttachmentClipboard.materialDragType, AttachmentClipboard.privateType,
+                                                               AttachmentClipboard.materialCopyType]) == nil else { return [] }
+        let types: [NSPasteboard.PasteboardType] = acceptsText ? [.fileURL, .png, .tiff, .string, urlType] : [.fileURL, .png, .tiff]
+        return sender.draggingPasteboard.availableType(from: types) != nil ? .copy : []
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        guard draggingEntered(sender) == .copy, let imports = VaultPasteboard.attachments(from: sender.draggingPasteboard) else { return false }
-        accepted(imports)
-        return true
+        guard draggingEntered(sender) == .copy else { return false }
+        return accept(sender.draggingPasteboard)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -99,13 +102,15 @@ struct MaterialPasteTarget<Content: View>: NSViewRepresentable {
     let enabled: Bool
     let accepted: ([VaultImport]) -> Void
     let acceptsFileDrops: Bool
+    let acceptsText: Bool
     let acceptReference: (NSPasteboard) -> Bool
     let content: Content
 
-    init(enabled: Bool, acceptsFileDrops: Bool = false, accepted: @escaping ([VaultImport]) -> Void,
+    init(enabled: Bool, acceptsFileDrops: Bool = false, acceptsText: Bool = false, accepted: @escaping ([VaultImport]) -> Void,
          acceptReference: @escaping (NSPasteboard) -> Bool = { _ in false }, @ViewBuilder content: () -> Content) {
         self.enabled = enabled
         self.acceptsFileDrops = acceptsFileDrops
+        self.acceptsText = acceptsText
         self.accepted = accepted
         self.acceptReference = acceptReference
         self.content = content()
@@ -115,6 +120,7 @@ struct MaterialPasteTarget<Content: View>: NSViewRepresentable {
     func updateNSView(_ view: MaterialPasteView, context: Context) {
         view.isPasteEnabled = enabled
         view.acceptsFileDrops = acceptsFileDrops
+        view.acceptsText = acceptsText
         view.accepted = accepted
         view.acceptReference = acceptReference
         view.update(AnyView(content))

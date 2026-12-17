@@ -4,7 +4,13 @@ import Observation
 import StudioCore
 
 @MainActor @Observable
-final class IntentStreamModel {
+final class IntentStreamModel: Identifiable {
+    let id: UUID
+    @ObservationIgnored weak var workspace: StreamWorkspace?
+    @ObservationIgnored let viewport = StreamViewport()
+    @ObservationIgnored private var lastQuery = ""
+    @ObservationIgnored private var searchWorker: Task<StreamSearchResult, Error>?
+    @ObservationIgnored private var searchGeneration = UUID()
     let documents: VaultSession
     private(set) var index = VaultStreamIndex(projects: [], entries: [])
     private(set) var entries: [VaultStreamEntry] = []
@@ -21,7 +27,7 @@ final class IntentStreamModel {
     private(set) var part = VaultDocument.prompt
     private(set) var anchor: String?
     private(set) var anchorSerial = 0
-    private(set) var previews: [String: String] = [:]
+    private(set) var previews: [String: StreamExcerpt] = [:]
     private(set) var history: [PromptVersion] = []
     private(set) var historyTotal = 0
     private(set) var historyNext: Int?
@@ -30,6 +36,8 @@ final class IntentStreamModel {
     private var matchedIDs: Set<String>?
     @ObservationIgnored private var previewAccess: [String] = []
     @ObservationIgnored private let previewsIO = StreamExcerptReader()
+    @ObservationIgnored private var viewportExcerpts: Task<Void, Never>?
+    @ObservationIgnored private var viewportWanted: [VaultStreamEntry] = []
     @ObservationIgnored private var sequence = UUID()
     @ObservationIgnored private var indexRequest = UUID()
     @ObservationIgnored private var historyRequest = UUID()
@@ -38,10 +46,77 @@ final class IntentStreamModel {
     @ObservationIgnored private var activationWorker: Task<[VaultDocument: VaultText], Error>?
     @ObservationIgnored private var revisionWorker: Task<VaultText, Error>?
 
-    init(_ documents: VaultSession) { self.documents = documents }
+    var editorLayout = StreamEditorLayout.stacked
+    var editorFraction = 0.54
+    var solo: VaultDocument?
+    var viewportBookmark: StreamBookmark?
+    var readerBookmark: [VaultDocument: StreamEditorBookmark] = [:]
+    var modeBookmark: [VaultDocument: VaultEditorMode] = [:]
+    var selectedVersion: Int?
+    var quick: StreamQuickDraft?
+    var quickFocus = 0
+    var isAtNewest = true
 
-    var rows: [StreamRow] { StreamRow.timeline(entries) }
-    var selection: VaultStreamEntry? { index.entries.first { $0.id == activeID } }
+    init(_ documents: VaultSession, id: UUID = UUID(), workspace: StreamWorkspace? = nil) {
+        self.documents = documents; self.id = id; self.workspace = workspace
+    }
+
+    var rows: [StreamRow] { StreamRow.timeline(Array(entries.reversed())) }
+    var selection: VaultStreamEntry? { activeID.flatMap(index.entry) }
+    var isEditing: Bool { workspace?.editingPane == id || workspace == nil }
+
+    func replaceCatalog(_ updated: VaultStreamIndex) { index = updated }
+
+    func apply(_ updated: VaultStreamIndex, initial: Bool = false) {
+        let bookmark = isAtNewest || initial ? nil : viewportBookmark
+        index = updated
+        matchedIDs = query.trimmed.isEmpty ? nil : (matchedIDs ?? []).union(headerMatches() ?? [])
+        if let activeID, updated.entry(activeID) == nil, !documents.dirty {
+            self.activeID = nil
+            if isEditing { try? documents.clearStreamSelection(); mountedID = nil }
+        }
+        if initial { resetPage(); if let bookmark = viewportBookmark { go(to: bookmark.id, publishAnchor: false) }; return }
+        let preserving = bookmark?.id ?? (isEditing ? mountedID : nil)
+        rebuild(count: max(5, entries.count), including: preserving)
+        if isAtNewest { setAnchor(StreamBookmark.end) }
+        else if let bookmark { setAnchor("demand:" + bookmark.id) }
+    }
+
+    func configure(_ state: StreamSavedPane) {
+        project = state.project
+        query = state.query
+        editorLayout = state.layout
+        editorFraction = state.editorFraction
+        activeID = state.selection
+        selectedVersion = state.version
+        part = state.part
+        modeBookmark = state.modes.compactMapValues(VaultEditorMode.init(rawValue:))
+        readerBookmark = state.reader
+        viewportBookmark = state.bookmark
+        isAtNewest = state.bookmark == nil
+    }
+
+    func archiveSnapshot(weight: Double) -> StreamSavedPane {
+        .init(id: id, project: project, weight: weight, layout: editorLayout, editorFraction: editorFraction,
+              query: query, selection: activeID, version: selectedVersion, part: part, modes: modeBookmark.mapValues(\.rawValue),
+              reader: readerBookmark, bookmark: isAtNewest ? nil : viewportBookmark)
+    }
+
+    func changeProject(_ project: String?) async -> Bool {
+        guard self.project != project else { return true }
+        if isEditing && mountedID != nil {
+            do { try documents.prepareToLeaveStream() } catch { documents.error = error.localizedDescription; return false }
+            await closeEditor()
+            selectedVersion = nil
+        }
+        self.project = project
+        searchWorker?.cancel(); searchGeneration = UUID(); searching = false
+        query = ""; lastQuery = ""; matchedIDs = nil; searchLimited = false
+        activeID = nil; viewportBookmark = nil; isAtNewest = true; quick = nil
+        resetPage()
+        setAnchor(StreamBookmark.end)
+        return true
+    }
 
     func refresh(initial: Bool = false) async {
         guard let store = documents.store else {
@@ -95,27 +170,42 @@ final class IntentStreamModel {
         resetPage()
     }
 
-    func search() async {
+    func search(full: Bool = false) async {
         let query = self.query.trimmed
+        if query.isEmpty && lastQuery.isEmpty { return }
+        lastQuery = query
+        let generation = UUID()
+        searchGeneration = generation
+        searchWorker?.cancel()
+        searchWorker = nil
         let selected = self.project
-        do { try documents.prepareToLeaveStream() }
-        catch { documents.error = error.localizedDescription; return }
-        matchedIDs = headerMatches()
-        searchLimited = false
-        resetPage()
+        if isEditing {
+            do { try documents.prepareToLeaveStream() }
+            catch { documents.error = error.localizedDescription; return }
+        }
+        if !full {
+            isAtNewest = true; viewportBookmark = nil
+            matchedIDs = headerMatches()
+            searchLimited = false
+            resetPage()
+            setAnchor(StreamBookmark.end)
+        }
         guard !query.isEmpty, let vault = documents.store else { searching = false; return }
         searching = true
-        defer { if query == self.query.trimmed, selected == self.project { searching = false } }
+        defer { if searchGeneration == generation { searching = false; searchWorker = nil } }
         do { try await Task.sleep(for: .milliseconds(225)) }
         catch { return }
         let index = self.index
-        let worker = Task.detached(priority: .utility) { try StreamSearch.find(query, index: index, project: selected, vault: vault) }
+        let worker = Task.detached(priority: .utility) { try StreamSearch.find(query, index: index, project: selected, vault: vault, full: full) }
+        searchWorker = worker
         do {
             let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-            guard !Task.isCancelled, query == self.query.trimmed, selected == self.project, documents.store === vault else { return }
+            guard !Task.isCancelled, searchGeneration == generation, query == self.query.trimmed,
+                  selected == self.project, documents.store === vault else { return }
             matchedIDs = result.ids
             searchLimited = result.limited
             resetPage()
+            setAnchor(StreamBookmark.end)
         } catch is CancellationError {}
         catch { if !Task.isCancelled, documents.store === vault { documents.error = error.localizedDescription } }
     }
@@ -128,12 +218,13 @@ final class IntentStreamModel {
 
     func loadMore(maintaining view: String? = nil) {
         guard let next else { return }
-        if let activeID, mountedID != nil, entries.count >= Self.mountedRowBudget,
+        if let activeID, isEditing, mountedID != nil, entries.count >= Self.mountedRowBudget,
            entries.prefix(5).contains(where: { $0.id == activeID }) {
             // An editor far outside the viewport cannot pin an unbounded list.
             // Commit its active buffer before releasing the native view.
             do { try documents.prepareToLeaveStream() }
             catch { documents.error = error.localizedDescription; return }
+            rememberReader()
             mountedID = nil
         }
         let new = index.page(after: next, project: project, matching: matchedIDs)
@@ -143,7 +234,7 @@ final class IntentStreamModel {
         if entries.count > Self.mountedRowBudget {
             entries.removeFirst(entries.count - Self.mountedRowBudget)
             hasNewer = true
-            setAnchor(view ?? entries.first.map { "demand:" + $0.id })
+            if workspace == nil || view != nil { setAnchor(view ?? entries.first.map { "demand:" + $0.id }) }
         }
     }
 
@@ -153,23 +244,28 @@ final class IntentStreamModel {
         guard !more.isEmpty else { hasNewer = false; return }
         let old = entries
         let combined = more + old
-        if combined.count > Self.mountedRowBudget, let id = mountedID,
+        if combined.count > Self.mountedRowBudget, isEditing, let id = mountedID,
            combined.dropFirst(Self.mountedRowBudget).contains(where: { $0.id == id }) {
             do { try documents.prepareToLeaveStream() }
             catch { documents.error = error.localizedDescription; return }
+            rememberReader()
             mountedID = nil
         }
         entries = Array(combined.prefix(Self.mountedRowBudget))
         if combined.count > Self.mountedRowBudget { next = entries.last?.cursor }
         hasNewer = entries.first.map { !index.preceding($0.cursor, project: project, matching: matchedIDs, limit: 1).isEmpty } ?? false
-        setAnchor(view ?? ("demand:" + first.id))
+        if workspace == nil || view != nil { setAnchor(view ?? ("demand:" + first.id)) }
     }
 
     func showLatest() {
-        do { try documents.prepareToLeaveStream() }
-        catch { documents.error = error.localizedDescription; return }
+        if isEditing {
+            do { try documents.prepareToLeaveStream() }
+            catch { documents.error = error.localizedDescription; return }
+        }
+        isAtNewest = true
+        viewportBookmark = nil
         resetPage()
-        setAnchor(entries.first.map { "demand:" + $0.id })
+        setAnchor(StreamBookmark.end)
     }
 
     private func resetPage() {
@@ -186,7 +282,7 @@ final class IntentStreamModel {
         let target = requested.flatMap { id in index.entries.first {
             $0.id == id && (project == nil || $0.demand.project == project) && matchedIDs?.contains(id) != false
         } }
-        let leading = hasNewer ? entries.first.flatMap { old in index.entries.first { $0.id == old.id } } : nil
+        let leading = !isAtNewest && hasNewer ? entries.first.flatMap { index.entry($0.id) } : nil
         let previous = leading.flatMap { index.preceding($0.cursor, project: project, matching: matchedIDs, limit: 1).last?.cursor }
         fill(after: previous, count: count)
         if let target, !entries.contains(where: { $0.id == target.id }) {
@@ -225,20 +321,41 @@ final class IntentStreamModel {
         guard let offset = index.entries.firstIndex(where: { $0.id == existing.id && $0.demand == newest.demand }),
               index.entries[offset].modified <= newest.modified else { return }
         var items = index.entries
-        items[offset] = .init(id: existing.id, demand: demand, modified: newest.modified)
+        items[offset] = .init(id: existing.id, demand: demand, modified: newest.modified, title: newest.title)
         index = .init(projects: index.projects, entries: items, unreadable: index.unreadable)
         previews.removeValue(forKey: existing.id)
         rebuild(count: max(5, entries.count), including: activeID)
+    }
+
+    func readVisibleExcerpts(_ ids: [String]) {
+        let rows = ids.prefix(14).compactMap(index.entry)
+        guard rows != viewportWanted else { return }
+        viewportWanted = rows
+        viewportExcerpts?.cancel()
+        viewportExcerpts = Task { [weak self] in
+            for row in rows {
+                guard !Task.isCancelled, let self else { return }
+                await requestExcerpt(row)
+            }
+        }
+    }
+
+    func stopVisibleExcerpts() {
+        viewportWanted = []
+        viewportExcerpts?.cancel()
+        viewportExcerpts = nil
     }
 
     func requestExcerpt(_ item: VaultStreamEntry) async {
         if previews[item.id] != nil { rememberPreview(item.id); return }
         guard previewAccess.count < 21, let store = documents.store else { return }
         let value = await previewsIO.read(in: store, demand: item.demand)
-        guard !Task.isCancelled, let value, documents.store === store, index.entries.contains(item) else { return }
+        guard !Task.isCancelled, let value, documents.store === store, index.entry(item.id) == item else { return }
         previews[item.id] = value
         rememberPreview(item.id)
     }
+
+    func invalidateExcerpt(_ id: String) { previews.removeValue(forKey: id) }
 
     private func rememberPreview(_ id: String) {
         previewAccess.removeAll { $0 == id }
@@ -249,6 +366,7 @@ final class IntentStreamModel {
     @discardableResult
     func activate(_ entry: VaultStreamEntry, part: VaultDocument = .prompt, mount: Bool = true) async -> Bool {
         guard let vault = documents.store else { return false }
+        if let workspace, !(await workspace.takeEditor(self)) { return false }
         let token = UUID()
         sequence = token
         activationWorker?.cancel()
@@ -269,24 +387,50 @@ final class IntentStreamModel {
                 try documents.prepareToLeaveStream()
                 await parkEditor()
                 guard !Task.isCancelled, sequence == token, documents.store === vault else { return false }
+                let changeSelection = activeID != entry.id
                 try documents.selectStream(entry, reading: text)
+                if changeSelection { readerBookmark = [:]; selectedVersion = nil }
+                else { documents.restoreStreamReaders(readerBookmark) }
+                if workspace != nil { documents.applyStreamModes(modeBookmark) }
                 historyRequest = UUID()
                 history = []; historyTotal = 0; historyNext = nil; readingHistory = false
-            } else if mount && (mountedID != entry.id || self.part != part || documents.preview != nil) {
-                await parkEditor()
-                guard !Task.isCancelled, sequence == token else { return false }
-                documents.stopPreview()
+            } else if mount {
+                if workspace == nil && (mountedID != entry.id || self.part != part || documents.preview != nil) {
+                    await parkEditor()
+                    guard !Task.isCancelled, sequence == token else { return false }
+                }
+                if part == .prompt { documents.stopPreview(); selectedVersion = nil }
             }
             activeID = entry.id
             documents.bindStreamID(entry)
             if mount {
                 self.part = part
+                if solo != nil { solo = part }
                 mountedID = entry.id
                 documents.focusStreamEditor(part)
             }
+            workspace?.changed()
             return true
         } catch is CancellationError { return false }
         catch { if sequence == token { documents.error = error.localizedDescription }; return false }
+    }
+
+    func rememberReader() {
+        guard isEditing else { return }
+        if mountedID != nil { readerBookmark = documents.streamReaders() }
+        modeBookmark = documents.currentStreamModes()
+        part = documents.focused
+    }
+
+    func yieldEditor() async throws {
+        try documents.prepareToLeaveStream()
+        sequence = UUID()
+        activationWorker?.cancel(); revisionWorker?.cancel()
+        historyRequest = UUID(); readingHistory = false
+        rememberReader()
+        await parkEditor()
+        documents.stopPreview()
+        documents.setStreamShelf(false)
     }
 
     private func parkEditor() async {
@@ -304,11 +448,8 @@ final class IntentStreamModel {
     func closeEditor() async {
         do {
             try documents.prepareToLeaveStream()
-            sequence = UUID()
-            activationWorker?.cancel(); revisionWorker?.cancel()
-            await parkEditor()
-            documents.stopPreview()
-            documents.setStreamShelf(false)
+            try await yieldEditor()
+            workspace?.changed()
         } catch { documents.error = error.localizedDescription }
     }
 
@@ -319,50 +460,23 @@ final class IntentStreamModel {
         } catch { documents.error = error.localizedDescription }
     }
 
-    func create(title: String, project: String, newProject: Bool) async -> Bool {
-        guard let vault = documents.store, !title.trimmed.isEmpty, !project.trimmed.isEmpty else { return false }
-        do {
-            try documents.prepareToLeaveStream()
-            let work = Task.detached(priority: .userInitiated) {
-                if newProject { return try vault.createProjectWithDemand(project, title: title) }
-                return try vault.createDemand(title, in: project)
-            }
-            let created = try await work.value
-            guard documents.store === vault, !Task.isCancelled else { return false }
-            self.project = nil; query = ""; matchedIDs = nil
-            await refresh()
-            guard let item = index.entries.first(where: { $0.demand == created }) else { throw VaultError.missing }
-            resetPage()
-            _ = await activate(item)
-            go(to: item.id)
-            return true
-        } catch { if !Task.isCancelled, documents.store === vault { documents.error = error.localizedDescription }; return false }
-    }
-
-    func rename(_ entry: VaultStreamEntry, to title: String) async -> Bool {
-        guard let vault = documents.store else { return false }
-        do {
-            try documents.prepareToLeaveStream()
-            let wasOpen = documents.demand == entry.demand
-            if wasOpen { await parkEditor() }
-            let new = try vault.renameDemand(entry.demand, to: title)
-            guard documents.store === vault else { return false }
-            await refresh()
-            if let item = index.entries.first(where: { $0.demand == new }) {
-                if wasOpen { _ = await activate(item, part: part) }
-                go(to: item.id)
-            }
-            return true
-        } catch { if documents.store === vault { documents.error = error.localizedDescription }; return false }
-    }
-
-    func go(to id: String) {
+    func go(to id: String, publishAnchor: Bool = true) {
         if !entries.contains(where: { $0.id == id }), let item = index.entries.first(where: { $0.id == id }) {
             if project != nil, project != item.demand.project { project = nil }
             if matchedIDs?.contains(id) == false { query = ""; matchedIDs = nil }
             rebuild(count: max(5, entries.count), including: id)
         }
-        setAnchor("demand:" + id)
+        if publishAnchor { setAnchor("demand:" + id) }
+    }
+
+    func adopt(_ draft: VaultStreamEntry, part: VaultDocument, selection: NSRange? = nil) async {
+        go(to: draft.id, publishAnchor: false)
+        guard await activate(draft, part: part) else { return }
+        let length = documents.buffer(part).text.utf16.count
+        let at = min(length, max(0, selection?.location ?? length))
+        documents.requestCaret(NSRange(location: at, length: min(length - at, selection?.length ?? 0)), in: part)
+        showLatest()
+        go(to: draft.id)
     }
 
     func copyWorkingPrompt(_ item: VaultStreamEntry, to board: NSPasteboard) async {
@@ -405,9 +519,22 @@ final class IntentStreamModel {
         do {
             _ = try await documents.saveStreamVersion()
             guard documents.demand == demand else { return }
-            await touch(demand)
+            if let workspace { await workspace.touch(demand) }
+            else { await touch(demand) }
             if activeID != nil { await loadHistory() }
         } catch { documents.error = error.localizedDescription }
+    }
+
+    func followEditorFocus(_ target: VaultDocument) {
+        guard mountedID != nil, part != target else { return }
+        part = target
+        workspace?.changed()
+    }
+
+    func switchPartKeepingPreview(_ part: VaultDocument) {
+        self.part = part
+        documents.focusStreamEditor(part)
+        workspace?.changed()
     }
 
     func openVersion(_ version: PromptVersion, entry: VaultStreamEntry) async {
@@ -425,12 +552,16 @@ final class IntentStreamModel {
             let text = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             guard !Task.isCancelled, sequence == token, documents.selectionID == selection else { return }
             try documents.prepareToLeaveStream()
-            await parkEditor()
-            guard !Task.isCancelled, sequence == token, documents.selectionID == selection else { return }
+            if workspace == nil {
+                await parkEditor()
+                guard !Task.isCancelled, sequence == token, documents.selectionID == selection else { return }
+            }
+            selectedVersion = version.number
             documents.showStreamHistory(version, text)
             part = .prompt
             activeID = entry.id
             mountedID = entry.id
+            workspace?.changed()
         } catch is CancellationError {}
         catch { if !Task.isCancelled { documents.error = error.localizedDescription } }
     }
@@ -455,10 +586,14 @@ final class IntentStreamModel {
     func closeComparison() { comparing = nil }
 
     func restore(_ reading: PromptReading, entry: VaultStreamEntry) async {
+        guard isEditing, documents.demand == entry.demand, activeID == entry.id,
+              documents.preview?.version == reading.version else {
+            documents.notice = "当前需求已变化，未恢复该版本。"; return
+        }
         do {
             try documents.restoreStreamHistory(reading)
             _ = await activate(entry)
-            await touch(entry.demand)
+            if let workspace { await workspace.touch(entry.demand) } else { await touch(entry.demand) }
         } catch { documents.error = error.localizedDescription }
     }
 
