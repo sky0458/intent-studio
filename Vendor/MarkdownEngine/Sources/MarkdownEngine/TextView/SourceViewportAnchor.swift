@@ -4,6 +4,7 @@ import AppKit
 struct SourceViewportAnchor {
     let offset: Int
     let delta: CGFloat
+    var isAbsoluteTop = false
 }
 
 extension NativeTextView {
@@ -12,6 +13,11 @@ extension NativeTextView {
         defer { ViewportTiming.end("anchor.capture", started) }
         guard let scroll = enclosingScrollView, let host = scroll.documentView,
               !scroll.contentView.bounds.isEmpty, (textStorage?.length ?? 0) > 0 else { return nil }
+        // The top text inset has no fragment: AppKit's hit testing can
+        // report EOF here. Preserve the actual top, not a text hit test.
+        if configuration.standardMarkdownOnly, scroll.contentView.bounds.minY <= -scroll.contentInsets.top + 0.5 {
+            return .init(offset: 0, delta: 0, isAbsoluteTop: true)
+        }
         let top = convert(NSPoint(x: frame.minX + textContainerInset.width + 1,
                                   y: scroll.contentView.bounds.minY + 0.5), from: host)
         let index = max(0, min(characterIndexForInsertion(at: top), (textStorage?.length ?? 1) - 1))
@@ -25,10 +31,17 @@ extension NativeTextView {
     func restoreSourceAnchor(_ anchor: SourceViewportAnchor?) {
         let started = ViewportTiming.begin()
         defer { ViewportTiming.end("anchor.restore", started) }
-        guard let anchor, let scroll = enclosingScrollView, let host = scroll.documentView,
-              anchor.offset < (textStorage?.length ?? 0),
-              let line = textKit2SourceLine(at: anchor.offset) else { return }
+        guard let anchor, let scroll = enclosingScrollView, let host = scroll.documentView else { return }
         let clip = scroll.contentView
+        if anchor.isAbsoluteTop {
+            let top = -scroll.contentInsets.top
+            if abs(clip.bounds.minY - top) > 0.25 {
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: top))
+                scroll.reflectScrolledClipView(clip)
+            }
+            return
+        }
+        guard anchor.offset < (textStorage?.length ?? 0), let line = textKit2SourceLine(at: anchor.offset) else { return }
         var bounds = clip.bounds
         let delta = max(0, min(anchor.delta, line.height - 1))
         bounds.origin.y = convert(NSPoint(x: 0, y: line.minY + delta), to: host).y

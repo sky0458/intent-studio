@@ -8,35 +8,20 @@ struct VaultWorkArea: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let demand = model.demand {
-                header(demand)
-                Divider()
+            if model.demand != nil {
                 editors.id(model.selectionID)
             } else { welcome }
             Divider()
             status
+        }
+        .sheet(item: Binding(get: { model.materialReferenceSearch }, set: { model.materialReferenceSearch = $0 })) { query in
+            MaterialReferencesSheet(search: query)
         }
         .sheet(item: Binding(get: { model.materialPreview }, set: { model.materialPreview = $0 })) { state in
             if let context = model.materialPreviewContext(state) {
                 AttachmentPreview(request: state.request, context: context)
             }
         }
-    }
-
-    private func header(_ item: VaultDemand) -> some View {
-        HStack(spacing: 11) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.project + " / 需求").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Text(item.name).font(.title2.bold()).lineLimit(1)
-            }
-            Spacer(minLength: 5)
-            Text("分屏").font(.caption).foregroundStyle(.secondary)
-            Picker("分屏方向", selection: Binding(get: { model.layout.direction }, set: { model.direction($0) })) {
-                ForEach(EditorDirection.allCases) { direction in
-                    Label(direction.label, systemImage: direction.symbol).tag(direction)
-                }
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 148).accessibilityIdentifier("editor-split-direction")
-        }.padding(.horizontal, 17).frame(height: 57)
     }
 
     private var editors: some View {
@@ -69,7 +54,7 @@ struct VaultWorkArea: View {
 
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Image(systemName: "folder").font(.system(size: 35, weight: .light)).foregroundStyle(Color.brand)
+            Image(systemName: "folder").font(.system(size: 35, weight: .light)).foregroundStyle(StudioPalette.accent)
             Text(model.project?.name ?? "把需求放进你的资源库").font(.system(size: 25, weight: .semibold))
             if let project = model.project {
                 Text("从左侧展开项目并选择需求。在项目下新建时，输入名称，回车即可建档。")
@@ -96,7 +81,9 @@ struct VaultWorkArea: View {
             Label("本地文件", systemImage: "internaldrive")
             if model.demand != nil {
                 Divider().frame(height: 12)
-                Text(model.dirty ? "尚未保存" : "已保存到磁盘")
+                Label(model.dirty ? "尚未保存" : "已保存到磁盘",
+                      systemImage: model.dirty ? "pencil" : "checkmark.circle")
+                    .foregroundStyle(model.dirty ? StudioPalette.warning : StudioPalette.secondary)
                 IconButton("在 Finder 显示当前文件", "arrow.up.right.square") {
                     if let demand = model.demand {
                         model.perform { model.reveal(try model.store?.demandURL(demand, file: model.focused)) }
@@ -108,11 +95,15 @@ struct VaultWorkArea: View {
                 ProgressView().controlSize(.small)
                 Text(progress + " · 另一编辑区仍可使用").lineLimit(1)
             } else {
-                Text(model.notice.isEmpty ? "正文、Prompt 和原始材料可直接粘贴图片／文件" : model.notice)
-                    .foregroundStyle(model.notice.isEmpty ? Color.secondary : Color.green).lineLimit(1)
+                if model.notice.isEmpty {
+                    Text("正文、Prompt 与原始材料均可粘贴").lineLimit(1)
+                } else {
+                    Label(model.notice, systemImage: "info.circle")
+                        .foregroundStyle(StudioPalette.primary).lineLimit(1).help(model.notice)
+                }
             }
         }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 13)
-            .frame(height: 29).background(Color.rail)
+            .frame(height: 29).background(StudioPalette.rail)
     }
 }
 
@@ -121,8 +112,8 @@ private struct DividerHandle: View {
     @State private var hover = false
     var body: some View {
         ZStack {
-            Rectangle().fill(hover ? Color.brand.opacity(0.12) : Color.rail)
-            Capsule().fill(hover ? Color.brand : Color.stroke)
+            Rectangle().fill(hover ? StudioPalette.selectionWash : StudioPalette.rail)
+            Capsule().fill(hover ? StudioPalette.accent : StudioPalette.edge)
                 .frame(width: direction == .stacked ? 31 : 3, height: direction == .stacked ? 3 : 31)
         }
         .contentShape(Rectangle())
@@ -137,43 +128,47 @@ private struct RequirementPane: View {
 
     var body: some View {
         GeometryReader { size in
-            let dockFits = size.size.width >= 493 && size.size.height >= 174
+            let dockFits = size.size.width >= 510 && size.size.height >= 204
             let selection = model.selectionID
             VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Label("需求正文", systemImage: "doc.plaintext").font(.headline).lineLimit(1)
-                    Spacer(minLength: 2)
+                StudioPaneHeader(title: "需求正文", symbol: "doc.plaintext") {
                     Button {
-                        model.loadAttachments()
-                        if dockFits { model.dockOpen.toggle() } else { compactMaterials.toggle() }
+                        toggleMaterials(dockFits: dockFits)
                     } label: {
                         Label("原始材料", systemImage: "paperclip").lineLimit(1)
-                    }.help("拖动已选原件到正文或 Prompt；空格快速预览")
+                    }.controlSize(.small).help("拖动已选原件到正文或 Prompt；空格快速预览")
                         .popover(isPresented: $compactMaterials) {
                             materialTarget(selection: selection).frame(width: 285, height: 350)
                         }
                     EditorModeMenu(part: .requirement)
                     IconButton("导入文件到正文", "square.and.arrow.down") { model.chooseFiles() }
                         .keyboardShortcut("i").disabled(!model.mayInsertMaterials(into: .requirement, selection: selection))
-                }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
+                }
                 Divider()
                 HStack(spacing: 0) {
                     LiveMarkdownEditor(part: .requirement)
                     if dockFits && model.dockOpen {
                         Divider()
-                        materialTarget(selection: selection).frame(width: 193)
+                        materialTarget(selection: selection).frame(width: 222)
                     }
                 }
             }
+            .onChange(of: model.materialToggleSerial) { _, _ in toggleMaterials(dockFits: dockFits) }
             .onChange(of: model.materialReveal) { _, reveal in
                 if reveal != nil && !dockFits { compactMaterials = true }
             }
         }
     }
 
+    private func toggleMaterials(dockFits: Bool) {
+        if dockFits { model.dockOpen.toggle(); if model.dockOpen { model.loadAttachments() } }
+        else { compactMaterials.toggle(); if compactMaterials { model.loadAttachments() } }
+    }
+
     private func materialTarget(selection: UUID) -> some View {
         let acceptReference: (NSPasteboard) -> Bool = { board in
-            model.pasteCopiedMaterials(board, at: model.attachmentInsertion(in: .requirement), into: .requirement, selection: selection)
+            model.pasteCopiedMaterials(board, at: model.attachmentInsertion(in: .requirement), into: .requirement,
+                                       selection: selection, includeEditorCopies: true)
         }
         return MaterialPasteTarget(enabled: model.mayInsertMaterials(into: .requirement, selection: selection), accepted: {
             model.startMaterialPaste($0, selection: selection)
@@ -204,6 +199,7 @@ private struct OriginalMaterialsBoard: View {
                 IconButton("设置项目附件目录", "gearshape") { model.attachmentSettings = true }
                     .disabled(model.progress != nil)
             }
+            StudioSearchField(prompt: "筛选材料", text: Binding(get: { model.materialSearch }, set: { model.filterMaterials($0) }))
             Picker("材料分类", selection: Binding(get: { model.selectedGroup }, set: { model.chooseGroup($0) })) {
                 Text("全部").tag(Optional<VaultAttachmentGroup>.none)
                 ForEach(VaultAttachmentGroup.allCases) { group in
@@ -212,19 +208,17 @@ private struct OriginalMaterialsBoard: View {
                 }
             }.controlSize(.small)
             if let problem = model.materialProblem {
-                Text(problem).foregroundStyle(.red).font(.caption).lineLimit(3)
+                StudioEmptyNotice(title: "无法读取原件", symbol: "exclamationmark.triangle", detail: problem, warning: true)
             } else if model.assets.isEmpty {
-                Text("还没有原件。粘贴后会保存文件并把链接写进需求正文。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                StudioEmptyNotice(title: "还没有材料", symbol: "paperclip", detail: "粘贴或导入文件后，可直接在两栏引用。")
+            } else if model.materialsInSelectedGroup.isEmpty {
+                StudioEmptyNotice(title: "没有符合条件的材料", symbol: "magnifyingglass")
             }
-            MaterialTable(files: model.materialsInSelectedGroup, selection: model.materialSelection,
+            MaterialTable(files: model.materialsInSelectedGroup, sizes: model.materialSizes, selection: model.materialSelection,
                 reveal: model.materialReveal, model: model)
                 .frame(minHeight: 32, maxHeight: .infinity)
 
             let chosen = model.selectedMaterials
-            if chosen.count == 1, let item = chosen.first, item.group == .images {
-                RawMaterialThumbnail(file: item).id(item.id)
-            }
             if !chosen.isEmpty {
                 HStack(spacing: 4) {
                     Text("已选 \(chosen.count) 项").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -243,6 +237,9 @@ private struct OriginalMaterialsBoard: View {
                     })
                     .help("⌘↩ 插入到\(model.lastMaterialTarget.materialTargetName) · 空格预览")
                     .accessibilityHint("⌘回车插入到\(model.lastMaterialTarget.materialTargetName)")
+                    if chosen.count == 1, let first = chosen.first {
+                        IconButton("查看引用情况", "link") { model.inspectMaterialReferences(first) }
+                    }
                 }
             }
             Button(action: paste) {
@@ -252,7 +249,7 @@ private struct OriginalMaterialsBoard: View {
                 .disabled(!model.mayInsertMaterials(into: .requirement, selection: model.selectionID))
                 .help("可点击材料区后按 ⌘V；已入库的材料可直接拖到两栏")
         }.padding(9).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Color.rail)
+            .background(StudioPalette.rail)
     }
 }
 
@@ -263,9 +260,7 @@ private struct PromptPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                Text("Prompt").font(.headline).lineLimit(1)
-                Spacer(minLength: 0)
+            StudioPaneHeader(title: "Prompt", symbol: "text.bubble") {
                 ViewThatFits(in: .horizontal) {
                     Button { chooseLinks() } label: {
                         Label("插入附件链接", systemImage: "paperclip").fixedSize()
@@ -285,13 +280,18 @@ private struct PromptPane: View {
                     versionsOpen.toggle()
                 }.disabled(model.progress != nil)
                     .popover(isPresented: $versionsOpen) { PromptHistoryView() }
-                Button("保存版本") { model.perform { try model.saveVersion() } }
-                    .controlSize(.small).buttonStyle(.borderedProminent).lineLimit(1)
-                    .disabled(model.buffer(.prompt).text.trimmed.isEmpty || model.progress != nil)
-                    .help("只保存 Prompt 工作稿，不保存正文或原件")
-            }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
+            }
             Divider()
             LiveMarkdownEditor(part: .prompt)
+        }
+        .onAppear { openRequestedHistory() }
+        .onChange(of: model.editorRevealSerial) { _, _ in openRequestedHistory() }
+    }
+
+    private func openRequestedHistory() {
+        if let requested = model.requestedHistoryVersion, model.preview?.version == requested {
+            model.requestedHistoryVersion = nil
+            versionsOpen = true
         }
     }
 
@@ -315,7 +315,7 @@ private struct PromptAssetPicker: View {
             Text("插入原件链接").font(.headline)
             Text("共享本项目的原件，不复制文件。").font(.caption).foregroundStyle(.secondary)
             if let failure {
-                Text(failure).font(.callout).foregroundStyle(.red)
+                Text(failure).font(.callout).foregroundStyle(StudioPalette.error)
             } else if files.isEmpty {
                 Text("请先在正文的「原始材料」导入附件。").font(.callout).foregroundStyle(.secondary)
             } else {
@@ -344,17 +344,23 @@ private struct PromptHistoryView: View {
             Heading(label: "Prompt 历史", count: model.versionRows.count)
             if let previous = model.preview {
                 HStack {
-                    Chip("V\(previous.version.number) · 只读")
+                    Chip("V\(previous.version.number) · 已保存 · 只读")
                     Spacer()
-                    Button("返回列表") { model.stopPreview() }
+                    IconButton("较旧的版本", "chevron.left") { showNeighbor(from: previous.version, offset: 1) }
+                        .disabled(neighbor(from: previous.version, offset: 1) == nil)
+                    IconButton("较新的版本", "chevron.right") { showNeighbor(from: previous.version, offset: -1) }
+                        .disabled(neighbor(from: previous.version, offset: -1) == nil)
+                    Button("列表") { model.stopPreview() }
                 }
                 LiveMarkdownEditor(part: .prompt, history: previous)
                 Button("复制历史 Markdown 原文") { model.copySource(previous.text.value, to: .general) }
                 Button("用作 Prompt 工作稿…") { confirm = true }
                     .disabled(model.progress != nil)
             } else if model.versionRows.isEmpty {
-                Text("点击「保存版本」后，这里才有 Prompt 快照。").font(.callout).foregroundStyle(.secondary)
+                StudioEmptyNotice(title: "尚未保存版本", symbol: "clock", detail: "工具栏的「保存 Prompt 版本」只会保存当前 Prompt。")
             } else {
+                Label("当前工作稿在编辑区", systemImage: "pencil")
+                    .font(.caption).foregroundStyle(StudioPalette.secondary)
                 ScrollView {
                     LazyVStack(spacing: 3) {
                         ForEach(model.versionRows) { item in
@@ -368,11 +374,20 @@ private struct PromptHistoryView: View {
                     }
                 }
             }
-        }.padding(13).frame(width: 360, height: 310, alignment: .topLeading)
+        }.padding(StudioMetrics.regular).frame(width: 390, height: 330, alignment: .topLeading)
             .confirmationDialog("替换当前 Prompt 工作稿？", isPresented: $confirm, titleVisibility: .visible) {
                 Button("替换工作稿", role: .destructive) { model.perform { try model.usePreview() } }
             } message: {
                 Text("当前工作稿未另存版本的内容将被替换。要保留这些修改，请先取消并保存版本。正文、原件和已有历史不会改变。")
             }
+    }
+
+    private func neighbor(from version: PromptVersion, offset: Int) -> PromptVersion? {
+        guard let index = model.versionRows.firstIndex(of: version), model.versionRows.indices.contains(index + offset) else { return nil }
+        return model.versionRows[index + offset]
+    }
+
+    private func showNeighbor(from version: PromptVersion, offset: Int) {
+        if let entry = neighbor(from: version, offset: offset) { model.perform { try model.showVersion(entry) } }
     }
 }

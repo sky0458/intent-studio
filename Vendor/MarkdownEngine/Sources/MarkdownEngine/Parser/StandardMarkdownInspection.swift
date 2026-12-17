@@ -27,7 +27,12 @@ public struct StandardMarkdownInspection: Sendable {
             case .paragraph, .blockLatex, .ext: .paragraph
             }
         }
-        links = MarkdownTokenizer.parseTokensViaAST(in: source, registry: .standard).compactMap { Self.link($0, source: text) }
+        links = Self.links(in: source)
+    }
+
+    public static func links(in source: String) -> [MarkdownLinkEvent] {
+        let text = source as NSString
+        return MarkdownTokenizer.parseTokensViaAST(in: source, registry: .standard).compactMap { link($0, source: text) }
     }
 
     private static func fenceLanguage(in block: String) -> String? {

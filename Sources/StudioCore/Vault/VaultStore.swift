@@ -104,6 +104,30 @@ public final class VaultStore: Sendable {
         }
     }
 
+    /// Names are on-disk directories. Renaming does not rewrite Markdown
+    /// links (their ancestry inside the project is identical), snapshots,
+    /// attachment identities or per-document display sidecars.
+    public func renameProject(_ project: VaultProject, to title: String) throws -> VaultProject {
+        let newName = try VaultPaths.name(title)
+        return try atRoot(writing: true) { root in
+            let previous = try Self.project(Self.projectFolder(project.name, in: root))
+            if newName == previous.name { return previous }
+            try root.publish(previous.name, as: newName)
+            return VaultProject(name: newName, attachmentDirectory: previous.attachmentDirectory)
+        }
+    }
+
+    public func renameDemand(_ demand: VaultDemand, to title: String) throws -> VaultDemand {
+        let newName = try VaultPaths.name(title)
+        return try atRoot(writing: true) { root in
+            _ = try Self.demandFolder(demand, in: root).reader(VaultDocument.requirement.filename)
+            if newName == demand.name { return demand }
+            let parent = try Self.projectFolder(demand.project, in: root).directory(Self.intentsFolder)
+            try parent.publish(demand.name, as: newName)
+            return VaultDemand(project: demand.project, name: newName)
+        }
+    }
+
     public func setAttachmentDirectory(_ path: String, for project: String) throws -> VaultProject {
         let relative = try VaultPaths.attachments(path)
         return try atRoot(writing: true) { root in

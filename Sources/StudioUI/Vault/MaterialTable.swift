@@ -26,6 +26,7 @@ struct MaterialDragPayload {
     private var updating = false
     weak var model: VaultSession?
     private(set) var files: [VaultAttachment] = []
+    private(set) var sizes: [String: Int64] = [:]
 
     func configure() {
         let column = NSTableColumn(identifier: .init("original-material"))
@@ -33,7 +34,7 @@ struct MaterialDragPayload {
         addTableColumn(column)
         headerView = nil
         autoresizingMask = [.width]
-        rowHeight = 29
+        rowHeight = 38
         intercellSpacing = NSSize(width: 2, height: 1)
         style = .plain
         backgroundColor = .clear
@@ -48,14 +49,16 @@ struct MaterialDragPayload {
         doubleAction = #selector(previewRow(_:))
     }
 
-    func update(files incoming: [VaultAttachment], selection: Set<String>, reveal: MaterialReveal?, model: VaultSession) {
+    func update(files incoming: [VaultAttachment], sizes incomingSizes: [String: Int64], selection: Set<String>,
+                reveal: MaterialReveal?, model: VaultSession) {
         self.model = model
         updating = true
         defer { updating = false }
-        if files != incoming || representedSelection != model.selectionID {
+        if files != incoming || sizes != incomingSizes || representedSelection != model.selectionID {
             representedSelection = model.selectionID
             clearDrag()
             files = incoming
+            sizes = incomingSizes
             reloadData()
         }
         let rows = IndexSet(files.indices.filter { selection.contains(files[$0].id) })
@@ -132,11 +135,21 @@ struct MaterialDragPayload {
                 _ = model.insertMaterials(chosen, into: part, selection: selection)
             }
         }
+        add("插入到当前编辑器",
+            enabled: model.mayInsertMaterials(into: model.focused, selection: selection) && chosen.count <= MaterialLinkEdit.limit) {
+            _ = model.insertMaterials(chosen, into: model.focused, selection: selection)
+        }
         menu.addItem(.separator())
         add("快速预览") { if model.selectionID == selection { model.previewMaterials(chosen) } }
         add("复制原图或文件") { if model.selectionID == selection { model.queueMaterialCopy(chosen, mode: .contents, to: .general) } }
         add("复制 Markdown 引用") { if model.selectionID == selection { model.queueMaterialCopy(chosen, mode: .markdown, to: .general) } }
         add("复制原始文件") { if model.selectionID == selection { model.queueMaterialCopy(chosen, mode: .files, to: .general) } }
+        add("查看引用情况…", enabled: chosen.count == 1) {
+            if model.selectionID == selection, let first = chosen.first { model.inspectMaterialReferences(first) }
+        }
+        add("打开原件", enabled: chosen.count == 1) {
+            if model.selectionID == selection, let first = chosen.first { model.openMarkdown(first.materialReference, selection: selection) }
+        }
         add("在 Finder 显示原件", enabled: chosen.count == 1) {
             if model.selectionID == selection, let first = chosen.first { model.revealAttachment(first) }
         }
@@ -195,6 +208,7 @@ private final class MaterialMenuItem: NSMenuItem {
 
 struct MaterialTable: NSViewRepresentable {
     let files: [VaultAttachment]
+    let sizes: [String: Int64]
     let selection: Set<String>
     let reveal: MaterialReveal?
     let model: VaultSession
@@ -216,7 +230,8 @@ struct MaterialTable: NSViewRepresentable {
             let identifier = NSUserInterfaceItemIdentifier("material-cell")
             let cell = table.makeView(withIdentifier: identifier, owner: nil) as? MaterialCell ?? MaterialCell()
             cell.identifier = identifier
-            cell.show(table.files[row])
+            let file = table.files[row]
+            cell.show(file, bytes: table.sizes[file.id], model: table.model)
             return cell
         }
     }
@@ -236,26 +251,40 @@ struct MaterialTable: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        (scroll.documentView as? MaterialTableView)?.update(files: files, selection: selection, reveal: reveal, model: model)
+        (scroll.documentView as? MaterialTableView)?.update(files: files, sizes: sizes, selection: selection, reveal: reveal, model: model)
     }
 }
 
+@MainActor
 private final class MaterialCell: NSTableCellView {
+    private let detail = NSTextField(labelWithString: "")
+    private var request: BlockOperation?
+    private var key: String?
+
     init() {
         super.init(frame: .zero)
         let image = NSImageView()
+        image.imageScaling = .scaleProportionallyUpOrDown
         let title = NSTextField(labelWithString: "")
         title.lineBreakMode = .byTruncatingMiddle
-        title.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        title.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let stack = NSStackView(views: [image, title])
+        detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 2)
+        detail.textColor = .secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingTail
+        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let labels = NSStackView(views: [title, detail])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 1
+        let stack = NSStackView(views: [image, labels])
         stack.orientation = .horizontal
-        stack.spacing = 6
+        stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            image.widthAnchor.constraint(equalToConstant: 14),
-            image.heightAnchor.constraint(equalToConstant: 15),
+            image.widthAnchor.constraint(equalToConstant: 26),
+            image.heightAnchor.constraint(equalToConstant: 25),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -265,10 +294,57 @@ private final class MaterialCell: NSTableCellView {
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ asset: VaultAttachment) {
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        request?.cancel()
+        request = nil
+        key = nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { request?.cancel(); request = nil; key = nil }
+    }
+
+    func show(_ asset: VaultAttachment, bytes: Int64?, model: VaultSession?) {
         textField?.stringValue = asset.filename
-        imageView?.image = NSImage(systemSymbolName: asset.group == .images ? "photo" : "doc", accessibilityDescription: nil)
-        toolTip = asset.filename
-        setAccessibilityLabel(asset.filename)
+        let label = asset.group.label
+        detail.stringValue = bytes.map { label + " · " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? label
+        toolTip = asset.filename + " · " + detail.stringValue
+        setAccessibilityLabel(toolTip)
+        let scope = model?.selectionID.uuidString ?? ""
+        let key = scope + ":" + asset.id + ":" + String(bytes ?? 0)
+        guard self.key != key else { return }
+        self.key = key
+        request?.cancel()
+        request = nil
+        let symbol: String = switch asset.group {
+        case .images: "photo"
+        case .docs: "doc.text"
+        case .spreadsheets: "tablecells"
+        case .slides: "rectangle.on.rectangle"
+        case .audio: "waveform"
+        case .video: "film"
+        case .archives: "archivebox"
+        case .others: "doc"
+        }
+        imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        guard asset.group == .images, let model, let vault = model.store, let demand = model.demand,
+              VaultVisibleImages.workers.operationCount < 20 else { return }
+        let reference = asset.materialReference
+        let work = BlockOperation()
+        work.qualityOfService = .utility
+        work.addExecutionBlock { [weak self, weak work] in
+            guard let work, !work.isCancelled else { return }
+            let data = try? vault.markdownAsset(reference, demand: demand, thumbnailMaximum: 56,
+                                                isCancelled: { work.isCancelled })
+            guard !work.isCancelled, let pixels = data?.thumbnail else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.key == key else { return }
+                self.imageView?.image = NSImage(cgImage: pixels, size: .zero)
+            }
+        }
+        request = work
+        VaultVisibleImages.workers.addOperation(work)
     }
 }

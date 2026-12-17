@@ -296,7 +296,7 @@ extension MarkdownStyler {
                 alignment: .left,
                 mode: mode,
                 restyleOnWidthChange: true,
-                extraAttributes: [.markdownTableGeometry: cells],
+                extraAttributes: [.markdownTableGeometry: cells, .markdownTableAppearance: renderAppearance.name.rawValue],
                 ctx: ctx,
                 attrs: &attrs
             )
@@ -861,5 +861,6 @@ private final class MarkdownTableRaster {
 }
 
 extension NSAttributedString.Key {
+    static let markdownTableAppearance = NSAttributedString.Key("MarkdownEngine.TableAppearance")
     static let markdownTableGeometry = NSAttributedString.Key("MarkdownEngine.TableGeometry")
 }

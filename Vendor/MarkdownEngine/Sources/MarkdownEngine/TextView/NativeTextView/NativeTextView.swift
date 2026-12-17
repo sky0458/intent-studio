@@ -89,6 +89,8 @@ final class NativeTextView: NSTextView {
     }
     var compositionIsChanging = false
     var deferredAppearanceRefresh = false
+    var deferredDynamicColorRedraw = false
+    private var paletteRefreshScheduled = false
     var pendingHostedPresentation: (source: Bool, editable: Bool)?
     var pendingModeAnchor: SourceViewportAnchor?
     var lastMeasuredStandardExtent: (width: CGFloat, revision: UInt64, height: CGFloat)?
@@ -268,9 +270,56 @@ final class NativeTextView: NSTextView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        if configuration.standardMarkdownOnly {
+            redrawDynamicColors()
+            return
+        }
         // Forward appearance changes to the embedder's highlighter via its registered notification.
         if let name = configuration.services.syntaxHighlighter.appearanceDidChangeNotification {
             NotificationCenter.default.post(name: name, object: self)
+        }
+    }
+
+    func observeDynamicColors() {
+        NotificationCenter.default.addObserver(self, selector: #selector(systemColorsUpdated),
+                                                name: NSColor.systemColorsDidChangeNotification, object: nil)
+    }
+
+    @objc private func systemColorsUpdated() {
+        guard window != nil else { return }
+        redrawDynamicColors()
+    }
+
+    /// The standard pipeline uses dynamic NSColors, not pre-resolved palette
+    /// bitmaps. A theme flip only redraws the visible surface and overlays.
+    /// It cannot write the source, regroup undo, access the raster cache or
+    /// invalidate the parsed Markdown. Never touch the composition attributes.
+    func redrawDynamicColors() {
+        guard !hasMarkedText(), !compositionIsChanging else {
+            deferredDynamicColorRedraw = true
+            return
+        }
+        deferredDynamicColorRedraw = false
+        refreshRasterPaletteSoon()
+        let cursor = isEditable ? (delegate as? NativeTextViewCoordinator)?.resolvedCaretColor ?? configuration.theme.bodyText
+            : NSColor.clear
+        if insertionPointColor != cursor { insertionPointColor = cursor }
+        setNeedsDisplay(visibleRect)
+        objects.outline?.needsDisplay = true
+        objects.toolbar?.needsDisplay = true
+        referenceDropMarker?.needsDisplay = true
+        for table in wideTableOverlays.values where table.frame.intersects(visibleRect) { table.needsDisplay = true }
+    }
+
+    private func refreshRasterPaletteSoon() {
+        guard !paletteRefreshScheduled else { return }
+        paletteRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            paletteRefreshScheduled = false
+            guard !hasMarkedText(), let coordinator = delegate as? NativeTextViewCoordinator,
+                  !configuration.rawSourceMode, let visible = standardVisibleSourceRange() else { return }
+            coordinator.refreshVisibleTablePalette(in: self, visible: visible)
         }
     }
 

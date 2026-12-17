@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links]
+    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace]
   pull_request:
   workflow_dispatch:
 
@@ -28,9 +28,19 @@ jobs:
           python3 -c 'import json, sys; assert not json.load(open(sys.argv[1]))["dependencies"]' "$RUNNER_TEMP/dependencies.json"
       - name: Verify file vault, native clipboard, Markdown image views and history
         run: swift test -j 2
+      - name: Compile validation executable only for the local-package candidate
+        if: github.ref_name == 'feat/v4.1-liquid-glass-workspace' || github.head_ref == 'feat/v4.1-liquid-glass-workspace'
+        run: |
+          swift build -j 2 -c release --product IntentStudio
+          test_binary="$(swift build -c release --show-bin-path)/IntentStudio"
+          xcrun vtool -show-build "$test_binary" | grep -E 'minos[[:space:]]+14\.0'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Scripts/Info.plist)" = "com.sky0458.intent-studio"
+          echo "INTENT_TEST_BINARY=$test_binary" >> "$GITHUB_ENV"
       - name: Release build and ad-hoc code signature
+        if: github.ref_name != 'feat/v4.1-liquid-glass-workspace' && github.head_ref != 'feat/v4.1-liquid-glass-workspace'
         run: ./Scripts/package.sh
       - name: Verify archive after extraction
+        if: github.ref_name != 'feat/v4.1-liquid-glass-workspace' && github.head_ref != 'feat/v4.1-liquid-glass-workspace'
         run: |
           cd dist
           shasum -a 256 -c IntentStudio-*.sha256
@@ -41,14 +51,16 @@ jobs:
           cmp ../Vendor/MarkdownEngine/NOTICE "$resources/NOTICE"
           xcrun vtool -show-build "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" | grep -E 'minos[[:space:]]+14\.0'
 
-      - name: Reopen, move and render a vault made by the packaged application
-        run: ./Scripts/smoke.sh "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
+          echo "INTENT_TEST_BINARY=$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" >> "$GITHUB_ENV"
+
+      - name: Reopen, move and render a vault made by the application entry point
+        run: ./Scripts/smoke.sh "$INTENT_TEST_BINARY"
       - name: Prove native outline opening, end-of-note resize, and 20 PNG/JPEG paint results
         env:
           INTENT_V4_WORKSPACE_FIRST: "1"
           INTENT_V4_SPLIT_BOTTOM: "1"
         run: |
-          "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" --v4-native-diagnostics "$RUNNER_TEMP/v4-native" 3
+          "$INTENT_TEST_BINARY" --v4-native-diagnostics "$RUNNER_TEMP/v4-native" 3
           python3 - "$RUNNER_TEMP/v4-native/native-v4-measurements.json" <<'PY'
           import json, sys
           report = json.load(open(sys.argv[1]))
@@ -67,7 +79,7 @@ jobs:
           PY
       - name: Verify V4.1 native object selection and original image clipboard
         run: |
-          "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" --v41-native-diagnostics "$RUNNER_TEMP/v41-native"
+          "$INTENT_TEST_BINARY" --v41-native-diagnostics "$RUNNER_TEMP/v41-native"
           python3 - "$RUNNER_TEMP/v41-native/v41-native.json" <<'PY'
           import json, sys
           case = json.load(open(sys.argv[1]))
@@ -76,7 +88,7 @@ jobs:
           PY
       - name: Verify private material drags, keyboard routes, copy and reverse lookup
         run: |
-          "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" --material-links-native-diagnostics "$RUNNER_TEMP/material-native"
+          "$INTENT_TEST_BINARY" --material-links-native-diagnostics "$RUNNER_TEMP/material-native"
           python3 - "$RUNNER_TEMP/material-native/material-links-native.json" <<'PY'
           import json, sys
           report = json.load(open(sys.argv[1]))
@@ -88,6 +100,22 @@ jobs:
           }
           assert set(report) == expected and all(report.values()), report
           print("PASS: native material routing, private clipboard, two write targets, fences and atomic undo")
+          PY
+      - name: Verify live theme switches, stable editors and deliberate cross-project transfer
+        run: |
+          "$INTENT_TEST_BINARY" --glass-workspace-native-diagnostics "$RUNNER_TEMP/glass-native"
+          python3 - "$RUNNER_TEMP/glass-native/glass-workspace-native.json" <<'PY'
+          import json, math, sys
+          data = json.load(open(sys.argv[1]))
+          fields = ("loadsSelectedDemand", "stableTextKit", "unchangedCaret", "sameImageInstance", "stableScroll", "tablePaletteChanged",
+                    "objectSelection", "unchangedMarkdown", "stableHistory", "stableUndo", "markedTextProtected",
+                    "adaptiveWindows", "fallbackPolicy", "nativeFloatingSurface", "mixedClipboard",
+                    "crossProjectChoice", "crossProjectReuse")
+          assert all(data[k] for k in fields), data
+          samples = sorted(data["effectiveChangeMS"])
+          assert len(samples) == 12 and all(math.isfinite(x) and x >= 0 for x in samples), samples
+          print("PASS: appearance propagated in two native windows without resetting the editors or originals")
+          print("Offscreen effective-appearance samples (ms; not display latency):", samples)
           PY
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'

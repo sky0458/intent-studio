@@ -42,13 +42,14 @@ public enum VaultMarkdownPath {
 }
 
 extension VaultStore {
-    public func markdownAsset(_ reference: MarkdownReference, demand: VaultDemand, isCancelled: () -> Bool = { false }) throws -> MarkdownAsset {
+    public func markdownAsset(_ reference: MarkdownReference, demand: VaultDemand, thumbnailMaximum: Int = 1024,
+                              isCancelled: () -> Bool = { false }) throws -> MarkdownAsset {
         // Reject external schemes or oversized/ambiguous path components before touching disk.
         let path = try VaultMarkdownPath.components(reference.href)
         let source = try openMarkdownAttachment(path, demand: demand)
         defer { try? source.file.close() }
         let thumbnail = reference.image && source.asset.group == .images
-            ? try ThumbnailCache.shared.decode(source.file, isCancelled: isCancelled)
+            ? try ThumbnailCache.shared.decode(source.file, maximumSide: min(1024, max(24, thumbnailMaximum)), isCancelled: isCancelled)
             : nil
         return MarkdownAsset(attachment: source.asset, thumbnail: thumbnail?.image, sourceSize: thumbnail?.originalSize)
     }
@@ -101,7 +102,7 @@ private final class ThumbnailCache: @unchecked Sendable {
         var info = stat()
         let limit = 64 * 1024 * 1024
         guard fstat(file.fileDescriptor, &info) == 0, info.st_size > 0, info.st_size <= limit else { return nil }
-        let key = "\(info.st_dev):\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_size)" as NSString
+        let key = "\(info.st_dev):\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec):\(info.st_size):\(maximumSide)" as NSString
         if cached, let pixels = values.object(forKey: key) { return pixels }
         var bytes = Data()
         while let next = try file.read(upToCount: 1_048_576), !next.isEmpty {

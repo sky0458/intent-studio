@@ -128,6 +128,7 @@ extension NativeTextViewCoordinator {
             view.deferredAppearanceRefresh = false
             refreshStandardPresentation(in: view, sourceMode: configuration.rawSourceMode)
         }
+        if view.deferredDynamicColorRedraw { view.redrawDynamicColors() }
     }
 
     /// Native text replacement with a single explicit undo group; no source
@@ -258,6 +259,11 @@ extension NSAttributedString.Key {
 }
 
 extension MarkdownEditorAccess {
+    public static func renderedTablePalette(in view: NSTextView, at index: Int) -> String? {
+        guard let store = view.textStorage, index >= 0, index < store.length else { return nil }
+        return store.attribute(.markdownTableAppearance, at: index, effectiveRange: nil) as? String
+    }
+
     public static func visibleImage(in view: NSTextView, at index: Int) -> NSImage? {
         guard let store = view.textStorage, index >= 0, index < store.length else { return nil }
         return store.attribute(.verifiedLocalImage, at: index, effectiveRange: nil) as? NSImage
@@ -317,6 +323,10 @@ extension NativeTextViewCoordinator {
             let length = editor.textStorage?.length ?? 0
             let width = editor.textContainer?.size.width ?? 0
             let previous = self.configuration.standardImageRange
+            let checkTablePalette = next != previous
+            defer {
+                if checkTablePalette { self.refreshVisibleTablePalette(in: editor, visible: next) }
+            }
             let firstStyling = needsInitialViewportStyling
             let refreshVisible = firstStyling || abs(lastImageViewportWidth - width) > 0.5
             guard refreshVisible || next != previous else { return }

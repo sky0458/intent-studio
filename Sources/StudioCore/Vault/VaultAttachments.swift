@@ -22,6 +22,12 @@ public struct VaultAttachment: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct VaultMaterialSummary: Identifiable, Equatable, Sendable {
+    public let attachment: VaultAttachment
+    public let bytes: Int64
+    public var id: String { attachment.id }
+}
+
 public enum VaultImport: Sendable {
     case file(URL)
     case png(Data)
@@ -39,20 +45,24 @@ public struct VaultPaste: Sendable {
 
 extension VaultStore {
     public func attachments(in project: String) throws -> [VaultAttachment] {
+        try materials(in: project).map(\.attachment)
+    }
+
+    public func materials(in project: String) throws -> [VaultMaterialSummary] {
         try atRoot { root in
             let project = try Self.projectFolder(project, in: root)
             var seen = Set<String>()
-            return try Self.approvedAttachmentRoots(in: project).flatMap { path -> [VaultAttachment] in
+            return try Self.approvedAttachmentRoots(in: project).flatMap { path -> [VaultMaterialSummary] in
                 let parent: VaultDirectory
                 do { parent = try project.directory(path) }
                 catch VaultError.system(_, let code) where code == ENOENT { return [] }
-                return try VaultAttachmentGroup.allCases.flatMap { group -> [VaultAttachment] in
+                return try VaultAttachmentGroup.allCases.flatMap { group -> [VaultMaterialSummary] in
                     guard try parent.node(group.rawValue) != nil else { return [] }
                     let folder = try parent.directory(group.rawValue)
                     return try Self.sortedNames(folder).compactMap { name in
-                        guard try folder.node(name) == .file else { return nil }
+                        guard let bytes = try folder.regularFileSize(name) else { return nil }
                         let asset = Self.attachment(group, path: path, name: name)
-                        return seen.insert(asset.id).inserted ? asset : nil
+                        return seen.insert(asset.id).inserted ? VaultMaterialSummary(attachment: asset, bytes: bytes) : nil
                     }
                 }
             }

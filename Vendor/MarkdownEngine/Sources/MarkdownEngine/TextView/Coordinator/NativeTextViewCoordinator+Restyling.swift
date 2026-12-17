@@ -516,6 +516,27 @@ extension NativeTextViewCoordinator {
         )
     }
 
+    /// Rasterized tables are the exception to dynamic AppKit text colors.
+    /// Repaint stale, already-rendered tables as they enter the viewport, or
+    /// once when the effective appearance flips. This pass never styles images
+    /// or assigns text/selection and reuses the current parse/geometry cache.
+    func refreshVisibleTablePalette(in view: NativeTextView, visible: NSRange) {
+        guard configuration.standardMarkdownOnly, !view.hasMarkedText(), !view.compositionIsChanging,
+              let store = view.textStorage, visible.length > 0 else { return }
+        let source = store.string
+        let parsed = parsedDocument(for: source)
+        let expected = view.effectiveAppearance.name.rawValue
+        let ranges = parsed.tableParagraphRanges.filter {
+            guard $0.location < store.length, NSIntersectionRange(visible, $0).length > 0,
+                  let old = store.attribute(.markdownTableAppearance, at: $0.location, effectiveRange: nil) as? String
+            else { return false }
+            return old != expected
+        }
+        guard !ranges.isEmpty else { return }
+        _ = restyleTextView(view, paragraphCandidates: ranges, tokens: parsed.tokens,
+                            classified: parsed.classified, blocks: parsed.blocks, sourceText: source, content: .tables)
+    }
+
     func applyInlineReplacement(_ request: InlineReplacementRequest, to textView: NSTextView) {
         lastAppliedInlineReplacementID = request.id
 

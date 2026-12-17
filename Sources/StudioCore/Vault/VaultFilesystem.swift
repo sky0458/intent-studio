@@ -87,6 +87,16 @@ final class VaultDirectory {
         }
     }
 
+    func regularFileSize(_ name: String) throws -> Int64? {
+        precondition(Self.isComponent(name))
+        var info = stat()
+        if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw VaultError.system("读取文件信息「\(name)」", errno)
+        }
+        return info.st_mode & S_IFMT == S_IFREG && info.st_size >= 0 ? info.st_size : nil
+    }
+
     func names() throws -> [String] {
         let reader = openat(fd, ".", Self.directoryFlags)
         guard reader >= 0 else { throw VaultError.system("列出「\(label)」", errno) }

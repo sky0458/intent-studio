@@ -245,7 +245,8 @@ struct AttachmentPreviewRequest: Identifiable {
         case .cut:
             guard canModify else { return }
             if links.allSatisfy(\.isVaultAttachment) { copy(links, in: view, board: board, cut: true) }
-            else { copyMarkdown(links, in: view, to: board); remove(links, from: view, actionName: "剪切链接") }
+            else if copyMarkdown(links, in: view, to: board) { remove(links, from: view, actionName: "剪切链接") }
+            else { session?.error = "未能写入剪贴板，引用已保留。" }
         case .remove:
             remove(links, from: view, actionName: "移除引用")
         }
@@ -286,10 +287,12 @@ struct AttachmentPreviewRequest: Identifiable {
         }
     }
 
-    private func copyMarkdown(_ links: [MarkdownLinkEvent], in view: NSTextView, to board: NSPasteboard = .general) {
+    @discardableResult
+    private func copyMarkdown(_ links: [MarkdownLinkEvent], in view: NSTextView, to board: NSPasteboard = .general) -> Bool {
         let ns = view.string as NSString
-        let text = links.compactMap { valid($0, in: ns) ? ns.substring(with: $0.range) : nil }.joined(separator: "\n")
-        if !text.isEmpty { AttachmentClipboard.copyText(text, to: board) }
+        guard !links.isEmpty, links.allSatisfy({ valid($0, in: ns) }) else { return false }
+        let text = links.map { ns.substring(with: $0.range) }.joined(separator: "\n")
+        return AttachmentClipboard.copyText(text, to: board)
     }
 
     private func valid(_ link: MarkdownLinkEvent, in text: NSString) -> Bool {
@@ -468,7 +471,7 @@ extension AttachmentInteraction {
         guard canModify, session?.progress == nil, let ticket = AttachmentClipboard.recognized(on: board), let editor else { return false }
         let vault = ticket.vault, demand = ticket.demand, refs = ticket.references
         let expected = editor.string
-        let sameProject = vault.root == self.vault.root && demand.project == self.demand.project
+        guard vault.root == self.vault.root, demand.project == self.demand.project else { return false }
         pendingIO?.cancel()
         pendingIO = Task { [weak self, weak editor] in
             let worker = Task.detached { try refs.map { try vault.attachmentInfo($0, demand: demand) } }
@@ -476,12 +479,8 @@ extension AttachmentInteraction {
                 let infos = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 guard let self, let editor, current, !Task.isCancelled, canModify,
                       editor.string.utf8.elementsEqual(expected.utf8) else { return }
-                if sameProject {
-                    let entries = ticket.spellings ?? infos.map(\.attachment.markdown)
-                    _ = insertReferences(entries, at: range.location + range.length, in: editor, action: "粘贴附件引用")
-                } else {
-                    session?.startPaste(infos.map { .file($0.url) }, at: range, into: part, selection: selection)
-                }
+                let entries = ticket.spellings ?? infos.map(\.attachment.markdown)
+                _ = insertReferences(entries, at: range.location + range.length, in: editor, action: "粘贴附件引用")
             } catch is CancellationError {}
             catch { if self?.current == true { self?.session?.error = error.localizedDescription } }
         }
@@ -550,7 +549,9 @@ extension AttachmentInteraction {
 
     func drop(_ sender: NSDraggingInfo, at range: NSRange, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) -> MarkdownObjectDrop {
         guard let source = sender.draggingSource as? AttachmentInteraction else {
-            return pasteTicket(from: sender.draggingPasteboard, at: range) ? .accepted : .unhandled
+            let board = sender.draggingPasteboard
+            guard board.availableType(from: [AttachmentClipboard.privateType]) != nil else { return .unhandled }
+            return pasteTicket(from: board, at: range) ? .accepted : .rejected
         }
         guard canModify, session?.progress == nil, let editor, let transfer = source.dragging, source.current,
               transfer.editor.string.utf8.elementsEqual(transfer.source.utf8),
@@ -559,7 +560,8 @@ extension AttachmentInteraction {
             return .rejected
         }
         guard source.vault.root == vault.root, source.demand.project == demand.project else {
-            return pasteTicket(from: sender.draggingPasteboard, at: range) ? .accepted : .rejected
+            session?.error = "跨项目请先复制，再确认导入；拖拽没有改动原件或正文。"
+            return .rejected
         }
         return completeDrop(transfer, from: source, into: editor, at: range, modifiers: modifiers) ? .accepted : .rejected
     }

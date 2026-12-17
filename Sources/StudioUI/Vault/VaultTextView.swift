@@ -78,6 +78,7 @@ struct VaultInlineName: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, let window, self.superview != nil else { return }
                 self.didFocus = window.makeFirstResponder(self)
+                if self.didFocus { self.selectText(nil) }
             }
         }
     }

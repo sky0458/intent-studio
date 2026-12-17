@@ -38,3 +38,11 @@ MarkdownEngine.
 V4.1 material board work adds a host-registered private reference transfer and
 a nonblocking TextKit landing indicator without introducing vault concepts to
 the engine. Existing file drops and document-object moves are unchanged.
+
+V4.1 unified workbench: the standard TextKit view redraws dynamic colors in
+place while fencing composition and retaining source/undo/viewport. A reusable
+floating control uses AppKit NSGlassEffectView on supported systems and native
+material or opaque fallback otherwise. Mixed selection publishes standard
+Markdown plus native RTF where applicable, and cut is contingent on successful
+publication. No application appearance preferences, Vault lookup or transfer
+policies enter MarkdownEngine.

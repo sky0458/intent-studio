@@ -8,7 +8,7 @@ import SwiftUI
 /// for a cache hit, never for filesystem data. All I/O and decoding use the
 /// store's open-descriptor and raster-only boundary on a bounded worker queue.
 final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
-    private static let workers: OperationQueue = {
+    static let workers: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "intent-studio.visible-image-decode"
         queue.qualityOfService = .userInitiated
@@ -21,12 +21,21 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
         init(_ image: NSImage) { self.image = image }
     }
 
+    private final class VisiblePixels {
+        weak var image: NSImage?
+        init(_ image: NSImage) { self.image = image }
+    }
+
     private let vault: VaultStore
     private let demand: VaultDemand
     private let id = UUID()
     private let cache = NSCache<NSString, Pixels>()
     private let lock = NSLock()
     private var pending: Set<String> = []
+    // NSTextStorage retains the currently painted pixels independently of
+    // NSCache. If AppKit evicts an optimization entry under memory pressure,
+    // reuse that still-live raster instead of reading/decoding it again.
+    private var paintedPixels: [String: VisiblePixels] = [:]
     private var retryViewport = false
     private var ledger = PresentationReferenceLedger()
     private var earlierCatalogs: [PresentationCatalog] = []
@@ -234,7 +243,11 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
                 }
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, let editor = self.editor, let visible = MarkdownEditorAccess.visibleSourceRange(in: editor),
+                guard let self, let editor = self.editor else { return }
+                // Metadata is for the toolbar. A warm photo already owns its
+                // raster and geometry; only badges or placeholders need paint.
+                if link.image, MarkdownEditorAccess.visibleImage(in: editor, at: link.range.location) != nil { return }
+                guard let visible = MarkdownEditorAccess.visibleSourceRange(in: editor),
                       NSIntersectionRange(link.range, visible).length > 0 else { return }
                 MarkdownEditorAccess.refreshObject(link, in: editor)
             }
@@ -246,6 +259,7 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
         if !link.image { return fileThumbnail(link) }
         let href = link.href
         if let image = cache.object(forKey: href as NSString)?.image { return image }
+        if let image = lock.withLock({ closed ? nil : paintedPixels[href]?.image }) { return image }
         let now = ProcessInfo.processInfo.systemUptime
         let ticket = lock.withLock { () -> Int? in
             guard !closed else { return nil }
@@ -268,6 +282,13 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
                 let image = NSImage(cgImage: result, size: asset?.sourceSize ?? NSSize(width: result.width, height: result.height))
                 geometryChanged = self.lock.withLock {
                     if self.geometry.count >= 1024 { self.geometry.removeAll(keepingCapacity: true) }
+                    if self.paintedPixels.count >= 256 {
+                        self.paintedPixels = self.paintedPixels.filter { $0.value.image != nil }
+                        if self.paintedPixels.count >= 256, let slot = self.paintedPixels.keys.first {
+                            self.paintedPixels.removeValue(forKey: slot)
+                        }
+                    }
+                    self.paintedPixels[href] = VisiblePixels(image)
                     let old = self.geometry.updateValue(image.size, forKey: href) ?? NSSize(width: 1024, height: 576)
                     return old != image.size
                 }

@@ -46,7 +46,9 @@ enum Launcher {
 
 struct IntentStudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
     private let workspace: VaultSession
+    @State private var theme = ThemeManager()
 
     init() {
         let args = CommandLine.arguments
@@ -59,13 +61,25 @@ struct IntentStudioApp: App {
 
     var body: some Scene {
         Window("Intent Studio", id: "studio") {
-            VaultWindow(session: workspace).onAppear { delegate.session = workspace }
+            VaultWindow(session: workspace, theme: theme).onAppear {
+                delegate.session = workspace
+                theme.applyToApplication()
+            }
         }.defaultSize(width: 1100, height: 735).windowResizability(.contentMinSize)
             .commands {
+                CommandGroup(replacing: .appInfo) {
+                    Button("关于 Intent Studio") { openWindow(id: "studio-about") }
+                }
+                CommandGroup(after: .sidebar) {
+                    StudioAppearanceCommand(manager: theme)
+                }
                 CommandGroup(after: .saveItem) {
                     Button("保存两个工作稿") { workspace.saveWorkingFiles() }.keyboardShortcut("s")
                 }
             }
-        Settings { IntentStudioPreferences() }
+        Settings { IntentStudioPreferences(theme: theme) }
+        Window("关于 Intent Studio", id: "studio-about") {
+            StudioAbout(theme: theme)
+        }.windowResizability(.contentSize)
     }
 }

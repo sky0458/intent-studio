@@ -45,7 +45,8 @@ extension NSAttributedString.Key {
     var hovered: MarkdownLinkEvent?
     var source: NSRange?
     var outline: ObjectOutline?
-    var toolbar: NSVisualEffectView?
+    var toolbar: NativeObjectToolbarSurface?
+    var toolbarSurface: NativeObjectToolbarSurface?
     var toolbarLink: MarkdownLinkEvent?
     var toolbarRegion: MarkdownRegion?
     var hide: DispatchWorkItem?
@@ -80,6 +81,11 @@ extension NSAttributedString.Key {
 
 @MainActor final class ObjectToolbarButton: NSButton {
     var handler: ObjectActionTarget?
+    var escape: (() -> Void)?
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, let escape { escape(); return }
+        super.keyDown(with: event)
+    }
 }
 
 @MainActor final class ObjectMenuItem: NSMenuItem {
@@ -299,6 +305,10 @@ extension NativeTextView {
             keyboardObjectSelection([link])
             return true
         }
+        if selector == #selector(NSResponder.insertTab(_:)), let chosen = objects.selected.first {
+            if objects.toolbar == nil { showObjectToolbar(chosen) }
+            if let control = objects.toolbar?.firstAction, window?.makeFirstResponder(control) == true { return true }
+        }
         if selector == #selector(NSResponder.deleteBackward(_:)) || selector == #selector(NSResponder.deleteForward(_:)) {
             return routeObjectCommand(.remove, to: .general)
         }
@@ -376,10 +386,8 @@ extension NativeTextView {
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.objects.hide = nil
-            if let window, self.objects.toolbar?.frame.contains(self.convert(window.mouseLocationOutsideOfEventStream, from: nil)) == true {
-                self.scheduleObjectHide()
-                return
-            }
+            // The shelf's tracking area owns hover. No repeating cursor scan.
+            guard self.objects.toolbar?.pointerInside != true else { return }
             self.objects.hovered = nil
             self.clearObjectToolbar()
         }
@@ -389,6 +397,8 @@ extension NativeTextView {
 
     func clearObjectToolbar() {
         objects.hide?.cancel(); objects.hide = nil
+        objects.toolbar?.resetHover()
+        objects.toolbar?.replaceButtons([])
         objects.toolbar?.removeFromSuperview()
         objects.toolbar = nil
         objects.toolbarLink = nil
@@ -404,16 +414,14 @@ extension NativeTextView {
 
     private func showStandardToolbar(_ actions: [MarkdownObjectAction], near rect: NSRect) {
         clearObjectToolbar()
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.blendingMode = .withinWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 7
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.spacing = 3
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        let effect = objects.toolbarSurface ?? NativeObjectToolbarSurface(frame: .zero)
+        objects.toolbarSurface = effect
+        effect.onHover = { [weak self] inside in
+            guard let self else { return }
+            if inside { objects.hide?.cancel(); objects.hide = nil }
+            else { scheduleObjectHide() }
+        }
+        var buttons: [NSButton] = []
         let slim = visibleRect.width < 430 && actions.count > 4
         let controls = slim ? Array(actions.prefix(2)) + [MarkdownObjectAction("更多", icon: "ellipsis", children: Array(actions.dropFirst(2)))] : actions
         for action in controls {
@@ -425,7 +433,16 @@ extension NativeTextView {
             if let icon = action.icon, let image = NSImage(systemSymbolName: icon, accessibilityDescription: action.title) {
                 button.image = image
             } else { button.title = action.title }
-            if action.active { button.contentTintColor = .controlAccentColor }
+            if action.active {
+                button.contentTintColor = .controlAccentColor
+                button.setAccessibilityValue("已选择")
+                if action.icon == nil { button.title = "✓ " + action.title }
+            }
+            button.escape = { [weak self] in
+                guard let self else { return }
+                window?.makeFirstResponder(self)
+                clearObjectToolbar()
+            }
             button.handler = ObjectActionTarget { [weak button] in
                 if !action.children.isEmpty, let button {
                     Self.objectMenu(action.children).popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
@@ -433,16 +450,9 @@ extension NativeTextView {
             }
             button.target = button.handler
             button.action = #selector(ObjectActionTarget.invoke(_:))
-            stack.addArrangedSubview(button)
+            buttons.append(button)
         }
-        effect.setAccessibilityLabel("Markdown 对象工具栏")
-        effect.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 5),
-            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -5),
-            stack.topAnchor.constraint(equalTo: effect.topAnchor, constant: 3),
-            stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -3)])
-        let fit = stack.fittingSize
-        effect.frame.size = NSSize(width: fit.width + 10, height: max(26, fit.height + 6))
+        effect.replaceButtons(buttons)
         addSubview(effect, positioned: .above, relativeTo: nil)
         objects.toolbar = effect
         placeObjectToolbar(effect, near: rect)
@@ -589,6 +599,10 @@ extension MarkdownEditorAccess {
 
     public static func interactiveToolbarCount(in view: NSTextView) -> Int {
         (view as? NativeTextView)?.objects.toolbar == nil ? 0 : 1
+    }
+
+    public static func nativeToolbarTreatment(in view: NSTextView) -> String? {
+        (view as? NativeTextView)?.objects.toolbar?.treatmentName
     }
 
     @discardableResult

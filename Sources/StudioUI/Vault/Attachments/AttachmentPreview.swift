@@ -95,8 +95,6 @@ enum AttachmentPreviewProvider {
             return .quickLook(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
         case .audio, .video:
             return .player(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
-        case .archive where ["zip"].contains(info.url.pathExtension.lowercased()):
-            return .quickLook(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
         case .file where supportsSystemPreview(info.url):
             return .quickLook(try AttachmentPreviewLease(info: info, reference: reference, vault: vault, demand: demand))
         case .archive, .file:
@@ -190,6 +188,7 @@ struct AttachmentPreview: View {
     @State private var zoom = 1.0
     @State private var pan = CGSize.zero
     @GestureState private var drag = CGSize.zero
+    @GestureState private var magnification: CGFloat = 1
     @State private var fullscreen: StillFullscreenWindow?
     @State private var copyTask: Task<Void, Never>?
 
@@ -223,23 +222,10 @@ struct AttachmentPreview: View {
                     Text("\(index + 1)/\(request.links.count)").font(.caption.monospacedDigit())
                     Button("下一张", systemImage: "chevron.right") { index += 1 }.labelStyle(.iconOnly).disabled(index + 1 == request.links.count)
                 }
-                if case .picture(let pixels, let originalWidth, let originalHeight) = content {
-                    let sampled = pixels.width != originalWidth || pixels.height != originalHeight
-                    Button("缩小", systemImage: "minus.magnifyingglass") { zoom = max(0.1, zoom / 1.25) }.labelStyle(.iconOnly)
-                    Button("适合窗口") { fit = true; zoom = 1; pan = .zero }
-                    Button("100%") { fit = false; zoom = 1; pan = .zero }
-                        .disabled(sampled).help(sampled ? "大图按资源预算预览；复制或打开的仍是原图。" : "按原始分辨率查看")
-                    Button("放大", systemImage: "plus.magnifyingglass") { zoom = min(8, zoom * 1.25) }.labelStyle(.iconOnly)
-                    Button("全屏", systemImage: "arrow.up.left.and.arrow.down.right") {
-                        fullscreen?.close()
-                        fullscreen = StillFullscreenWindow(pixels)
-                        fullscreen?.makeKeyAndOrderFront(nil)
-                    }.labelStyle(.iconOnly)
-                }
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-            }.padding(10).background(Color.rail)
+            }.padding(StudioMetrics.regular).background(StudioPalette.rail)
             Divider()
-            stage.frame(maxWidth: .infinity, maxHeight: .infinity)
+            stage.frame(maxWidth: .infinity, maxHeight: .infinity).background(StudioPalette.canvas)
             Divider()
             HStack {
                 Button("在 Finder 中显示") { context.reveal(link.reference) }
@@ -249,7 +235,7 @@ struct AttachmentPreview: View {
                     Button("复制原图") { context.copy(link, true) }.disabled(facts == nil)
                 }
                 Button("复制原始文件") { context.copy(link, false) }.disabled(facts == nil)
-            }.padding(10).background(Color.rail)
+            }.padding(StudioMetrics.regular).background(StudioPalette.rail)
         }.frame(minWidth: 590, idealWidth: 820, minHeight: 410, idealHeight: 650)
             .task(id: index) {
                 copyTask?.cancel()
@@ -280,15 +266,22 @@ struct AttachmentPreview: View {
                 GeometryReader { bounds in
                     let scale = fit ? max(0.02, min(1, min((bounds.size.width - 18) / CGFloat(width),
                                                         (bounds.size.height - 18) / CGFloat(height)))) : 1
+                    let size = min(8, max(0.1, zoom * magnification))
                     Image(decorative: pixels, scale: 1).resizable().scaledToFit()
-                        .frame(width: CGFloat(width) * scale * zoom, height: CGFloat(height) * scale * zoom)
+                        .frame(width: CGFloat(width) * scale * size, height: CGFloat(height) * scale * size)
                         .offset(x: pan.width + drag.width, y: pan.height + drag.height)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                         .gesture(DragGesture().updating($drag) { value, state, _ in state = value.translation }
                             .onEnded { pan.width += $0.translation.width; pan.height += $0.translation.height })
-                        .gesture(MagnifyGesture().onEnded { zoom = min(8, max(0.1, zoom * $0.magnification)) })
+                        .simultaneousGesture(MagnifyGesture().updating($magnification) { value, state, _ in
+                            state = value.magnification
+                        }.onEnded { zoom = min(8, max(0.1, zoom * $0.magnification)) })
                         .background(WheelZoom { delta in zoom = min(8, max(0.1, zoom * exp(delta * 0.012))) })
                         .accessibilityLabel("\(link.title) · \(width) × \(height)")
+                }
+                .overlay(alignment: .bottom) {
+                    pictureControls(pixels: pixels, width: width, height: height)
+                        .padding(.bottom, StudioMetrics.regular)
                 }
             case .pdf(let document):
                 StatefulPDFPreview(doc: document)
@@ -303,13 +296,34 @@ struct AttachmentPreview: View {
             case .player(let lease):
                 MediaAttachmentPreview(lease: lease, video: facts?.kind == .video)
             case .file:
-                ContentUnavailableView("文件原件", systemImage: "doc", description: Text("可打开、复制或另存，不自动运行文件。"))
+                StudioEmptyNotice(title: facts?.kind == .archive ? "压缩归档" : "文件原件", symbol: facts?.kind == .archive ? "archivebox" : "doc",
+                                  detail: "可复制或用系统应用打开原件；工作台不会自动运行或解压。")
             }
         } else if let error {
-            ContentUnavailableView("不能快速预览", systemImage: "exclamationmark.triangle", description: Text(error))
+            StudioEmptyNotice(title: "不能快速预览", symbol: "exclamationmark.triangle", detail: error, warning: true)
         } else {
             ProgressView("读取本地原件…")
         }
+    }
+
+    private func pictureControls(pixels: CGImage, width: Int, height: Int) -> some View {
+        let sampled = pixels.width != width || pixels.height != height
+        return HStack(spacing: StudioMetrics.fine) {
+            IconButton("缩小", "minus.magnifyingglass") { zoom = max(0.1, zoom / 1.25) }
+            IconButton("放大", "plus.magnifyingglass") { zoom = min(8, zoom * 1.25) }
+            Button("适合窗口") { fit = true; zoom = 1; pan = .zero }.buttonStyle(.borderless)
+            Button("100%") { fit = false; zoom = 1; pan = .zero }.buttonStyle(.borderless)
+                .disabled(sampled)
+                .help(sampled ? "这张原图较大，预览经过采样；复制的是原图。" : "按原始分辨率查看")
+            Divider().frame(height: 16)
+            IconButton("全屏预览", "arrow.up.left.and.arrow.down.right") {
+                fullscreen?.close()
+                fullscreen = StillFullscreenWindow(pixels)
+                fullscreen?.makeKeyAndOrderFront(nil)
+            }
+        }.padding(.horizontal, StudioMetrics.tight).padding(.vertical, 3)
+            .modifier(StudioFloatingSurface())
+            .accessibilityElement(children: .contain).accessibilityLabel("图片预览工具栏")
     }
 
     private func copyText() {
@@ -374,17 +388,30 @@ private struct WheelZoom: NSViewRepresentable {
 private struct StatefulPDFPreview: View {
     let doc: PreviewPDFDocument
     @State private var page = 1
+    @State private var pageEntry = "1"
+    @State private var thumbnails = true
     @State private var zoom: CGFloat? = nil
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button("上一页") { page -= 1 }.disabled(page <= 1)
-                Text("\(page) / \(doc.pdf.pageCount) 页").monospacedDigit()
-                Button("下一页") { page += 1 }.disabled(page >= doc.pdf.pageCount)
-                Button("−") { zoom = max(0.2, (zoom ?? 1) / 1.2) }.accessibilityLabel("缩小 PDF")
-                Button("+") { zoom = min(5, (zoom ?? 1) * 1.2) }.accessibilityLabel("放大 PDF")
-            }.padding(6)
-            PDFPane(doc: doc, page: $page, zoom: zoom)
+            HStack(spacing: StudioMetrics.tight) {
+                IconButton("缩略图", "rectangle.leftthird.inset.filled") { thumbnails.toggle() }
+                Spacer()
+                IconButton("上一页", "chevron.left") { page -= 1 }.disabled(page <= 1)
+                TextField("页码", text: $pageEntry).textFieldStyle(.roundedBorder).frame(width: 46)
+                    .multilineTextAlignment(.trailing).accessibilityLabel("PDF 页码")
+                    .onSubmit {
+                        page = Int(pageEntry).map { min(doc.pdf.pageCount, max(1, $0)) } ?? page
+                        pageEntry = String(page)
+                    }.onChange(of: page) { _, page in pageEntry = String(page) }
+                Text("/ \(doc.pdf.pageCount)").monospacedDigit().foregroundStyle(StudioPalette.secondary)
+                IconButton("下一页", "chevron.right") { page += 1 }.disabled(page >= doc.pdf.pageCount)
+                Spacer()
+                IconButton("缩小 PDF", "minus.magnifyingglass") { zoom = max(0.2, (zoom ?? 1) / 1.2) }
+                IconButton("放大 PDF", "plus.magnifyingglass") { zoom = min(5, (zoom ?? 1) * 1.2) }
+            }.padding(.horizontal, StudioMetrics.tight).frame(height: StudioMetrics.control)
+                .background(StudioPalette.rail)
+            Divider()
+            PDFPane(doc: doc, page: $page, zoom: zoom, showThumbnails: thumbnails)
         }
     }
 }
@@ -393,6 +420,31 @@ private struct PDFPane: NSViewRepresentable {
     let doc: PreviewPDFDocument
     @Binding var page: Int
     let zoom: CGFloat?
+    let showThumbnails: Bool
+
+    @MainActor final class Layout: NSView {
+        let pdf = PDFView()
+        let thumbnails = PDFThumbnailView()
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            pdf.displayMode = .singlePageContinuous
+            pdf.autoScales = true
+            thumbnails.pdfView = pdf
+            thumbnails.thumbnailSize = NSSize(width: 74, height: 92)
+            thumbnails.setAccessibilityLabel("PDF 缩略图")
+            addSubview(pdf)
+            addSubview(thumbnails)
+        }
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+        override func layout() {
+            super.layout()
+            let sidebar: CGFloat = thumbnails.isHidden ? 0 : 102
+            thumbnails.frame = NSRect(x: bounds.minX, y: bounds.minY, width: sidebar, height: bounds.height)
+            pdf.frame = NSRect(x: bounds.minX + sidebar, y: bounds.minY,
+                               width: max(0, bounds.width - sidebar), height: bounds.height)
+        }
+    }
 
     @MainActor final class Coordinator: NSObject {
         var changed: ((Int) -> Void)?
@@ -412,19 +464,22 @@ private struct PDFPane: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.document = doc.pdf
-        view.displayMode = .singlePageContinuous
-        view.autoScales = true
+    func makeNSView(context: Context) -> Layout {
+        let view = Layout(frame: .zero)
+        view.pdf.document = doc.pdf
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.pageChanged(_:)),
-                                               name: .PDFViewPageChanged, object: view)
+                                               name: .PDFViewPageChanged, object: view.pdf)
         return view
     }
-    func updateNSView(_ view: PDFView, context: Context) {
+    func updateNSView(_ layout: Layout, context: Context) {
+        let view = layout.pdf
         let coordinator = context.coordinator
         coordinator.changed = { next in if page != next { page = next } }
         if view.document !== doc.pdf { view.document = doc.pdf }
+        if layout.thumbnails.isHidden == showThumbnails {
+            layout.thumbnails.isHidden = !showThumbnails
+            layout.needsLayout = true
+        }
         if coordinator.commandedPage != page, let pdfPage = doc.pdf.page(at: page - 1) {
             coordinator.commandedPage = page
             if view.currentPage !== pdfPage { view.go(to: pdfPage) }
@@ -435,10 +490,11 @@ private struct PDFPane: NSViewRepresentable {
         }
     }
 
-    static func dismantleNSView(_ view: PDFView, coordinator: Coordinator) {
-        NotificationCenter.default.removeObserver(coordinator, name: .PDFViewPageChanged, object: view)
+    static func dismantleNSView(_ view: Layout, coordinator: Coordinator) {
+        NotificationCenter.default.removeObserver(coordinator, name: .PDFViewPageChanged, object: view.pdf)
         coordinator.changed = nil
-        view.document = nil
+        view.thumbnails.pdfView = nil
+        view.pdf.document = nil
     }
 }
 
@@ -541,7 +597,7 @@ private struct MediaAttachmentPreview: View {
                     for (i, value) in waveform.enumerated() {
                         let height = max(1, value * size.height)
                         let line = CGRect(x: CGFloat(i) * step, y: (size.height - height) / 2, width: max(1, step - 2), height: height)
-                        context.fill(Path(roundedRect: line, cornerRadius: 1), with: .color(.accentColor))
+                        context.fill(Path(roundedRect: line, cornerRadius: 1), with: .color(StudioPalette.accent))
                     }
                 }.frame(height: 43).padding(.horizontal, 10).accessibilityLabel("音频波形")
             }
@@ -674,6 +730,8 @@ private struct CodePane: NSViewRepresentable {
         let editor = SelectableCodeText(frame: .zero)
         editor.isEditable = false
         editor.isSelectable = true
+        editor.backgroundColor = .textBackgroundColor
+        editor.textColor = .labelColor
         editor.isVerticallyResizable = true
         editor.autoresizingMask = [.width]
         editor.minSize = .zero
@@ -771,7 +829,7 @@ private struct TableAttachmentPreview: View {
                                 let cell = Cell(r: row, c: col)
                                 Text(table.rows[row][col]).lineLimit(1)
                                     .frame(width: 132, height: 22, alignment: .leading).padding(.horizontal, 5)
-                                    .background(selected.contains(cell) ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.06))
+                                    .background(selected.contains(cell) ? StudioPalette.selectionWash : StudioPalette.hover)
                                     .onTapGesture { pick(cell) }
                                     .accessibilityAddTraits(selected.contains(cell) ? .isSelected : [])
                             }

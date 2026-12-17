@@ -194,20 +194,3 @@ extension AttachmentInteraction {
         }
     }
 }
-
-public struct IntentStudioPreferences: View {
-    @AppStorage("IntentStudio.ImageDefaultSize") private var size = AttachmentDisplayMode.medium.rawValue
-    public init() {}
-    public var body: some View {
-        Form {
-            Picker("默认图片展示大小", selection: $size) {
-                Text("大 · 100%").tag(AttachmentDisplayMode.large.rawValue)
-                Text("中 · 65%").tag(AttachmentDisplayMode.medium.rawValue)
-                Text("小 · 30%").tag(AttachmentDisplayMode.small.rawValue)
-                Text("仅标题").tag(AttachmentDisplayMode.title.rawValue)
-            }
-            Text("对已有引用设置的独立尺寸不变。所有设置均不写入 Markdown。")
-                .font(.callout).foregroundStyle(.secondary)
-        }.padding(20).frame(width: 404)
-    }
-}

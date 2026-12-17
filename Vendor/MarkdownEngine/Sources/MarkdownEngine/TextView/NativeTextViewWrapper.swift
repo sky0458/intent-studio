@@ -340,6 +340,7 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         if !configuration.standardMarkdownOnly { textView.string = initialState?.display ?? text }
         textView.standardHost = standardHost
         textView.delegate = context.coordinator
+        if configuration.standardMarkdownOnly { textView.observeDynamicColors() }
         // Intent Studio owns its scroll document height. AppKit's automatic
         // size-to-fit on every width change would lay out the note twice.
         textView.isVerticallyResizable = !configuration.standardMarkdownOnly
@@ -978,6 +979,7 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         if let editor = nsView.nativeTextView {
             editor.standardHost?.unmounted?(editor)
             editor.clearReferenceDropMarker()
+            editor.clearObjectToolbar()
         }
         // A restore still pending means the reader was never put back where they
         // were — recording the current offset would overwrite the good one with

@@ -79,6 +79,7 @@ private struct AttachmentEditorSurface: View {
         let buffer = session.buffer(part)
         let mode = saved == nil ? session.editorMode(part) : .reading
         surface(buffer: buffer, saved: saved, mode: mode)
+            .background(StudioPalette.canvas)
             .task {
                 interactions.updateDefault(AttachmentDisplayMode(rawValue: imageDefault) ?? .medium)
                 await interactions.load(saved ?? buffer.text)
@@ -98,6 +99,7 @@ private struct AttachmentEditorSurface: View {
     private func surface(buffer: EditorBuffer, saved: String?, mode: VaultEditorMode) -> NativeTextViewWrapper {
         var config = MarkdownEditorConfiguration()
         config.standardMarkdownOnly = true
+        config.theme = StudioPalette.editor
         config.interactiveObjects = true
         config.rawSourceMode = mode == .source
         config.spellChecking = .init(continuousSpellChecking: false, grammarChecking: false,
@@ -112,7 +114,7 @@ private struct AttachmentEditorSurface: View {
                 guard saved == nil, selection == session.selectionID else { return }
                 session.edit(source, in: part)
             }),
-            configuration: config, fontName: "Helvetica Neue", fontSize: 14,
+            configuration: config, fontName: NSFont.systemFont(ofSize: 14).fontName, fontSize: 14,
             documentId: id, isEditable: mode != .reading && session.importing != part,
             fileDrop: EditorFileDrop(action: { _, _ in mode == .reading ? .refuse : .insert },
                                      markdown: { _ in nil }, handOff: { _ in })
@@ -129,6 +131,7 @@ private struct AttachmentEditorSurface: View {
             host.unmounted = { session.unmountMaterialEditor($0, in: part, selection: selection) }
             host.selection = MarkdownSourceSelection(serial: buffer.caretRequest, range: buffer.caret)
             host.sourceEdit = buffer.nativeEdit
+            host.focusSerial = session.requestedEditorFocus == part ? session.editorRevealSerial : 0
             host.selected = { range in
                 if selection == session.selectionID { session.setCaret(range, in: part) }
             }
@@ -185,7 +188,7 @@ private struct AttachmentEditorSurface: View {
 }
 struct NativePromptHighlight: SyntaxHighlighter {
     var appearanceDidChangeNotification: Notification.Name? { nil }
-    func backgroundColor() -> NSColor { NSColor.secondaryLabelColor.withAlphaComponent(0.065) }
+    func backgroundColor() -> NSColor { StudioPalette.codeSurface }
     func codeFont(size: CGFloat) -> NSFont { .monospacedSystemFont(ofSize: size, weight: .regular) }
 
     private static let token = try! NSRegularExpression(pattern:
@@ -196,9 +199,9 @@ struct NativePromptHighlight: SyntaxHighlighter {
         guard language?.isEmpty == false, ns.length <= 24_000 else { return nil }
         let attributed = NSMutableAttributedString(string: code)
         for match in Self.token.matches(in: code, range: NSRange(location: 0, length: ns.length)) {
-            let color: NSColor = match.range(at: 1).location != NSNotFound ? .secondaryLabelColor
-                : match.range(at: 2).location != NSNotFound ? .systemGreen
-                : match.range(at: 3).location != NSNotFound ? .systemOrange : .systemPurple
+            let color: NSColor = match.range(at: 1).location != NSNotFound ? StudioPalette.syntaxComment
+                : match.range(at: 2).location != NSNotFound ? StudioPalette.syntaxString
+                : match.range(at: 3).location != NSNotFound ? StudioPalette.syntaxNumber : StudioPalette.syntaxKeyword
             attributed.addAttribute(.foregroundColor, value: color, range: match.range)
         }
         return attributed

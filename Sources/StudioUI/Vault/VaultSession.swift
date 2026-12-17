@@ -10,9 +10,16 @@ struct VaultProjectTree: Identifiable {
     var id: String { project.id }
 }
 
+enum InlineIntent: Equatable {
+    case create
+    case renameProject(VaultProject)
+    case renameDemand(VaultDemand)
+}
+
 struct InlineCreation: Identifiable, Equatable {
     let id = UUID()
     let parent: String?
+    var intent: InlineIntent = .create
     var name = ""
     var failure: String?
 }
@@ -49,11 +56,18 @@ public final class VaultSession {
     private(set) var versionRows: [PromptVersion] = []
     private(set) var preview: PromptReading?
     private(set) var assets: [VaultAttachment] = []
+    private(set) var materialSizes: [String: Int64] = [:]
+    private(set) var materialSearch = ""
     private(set) var selectedGroup: VaultAttachmentGroup?
     private(set) var materialProblem: String?
     private(set) var materialSelection: Set<String> = []
     private(set) var materialReveal: MaterialReveal?
     var materialPreview: MaterialPreviewState?
+    var pendingMaterialTransfer: PendingMaterialTransfer?
+    var materialReferenceSearch: MaterialUsageSearch?
+    var requestedHistoryVersion: PromptVersion?
+    private(set) var editorRevealSerial = 0
+    private(set) var requestedEditorFocus: VaultDocument?
     private(set) var lastMaterialTarget: VaultDocument = .requirement
     private(set) var errorDocument: VaultDocument?
     public private(set) var progress: String?
@@ -62,6 +76,7 @@ public final class VaultSession {
     var notice = ""
     var inline: InlineCreation?
     var dockOpen = true
+    private(set) var materialToggleSerial = 0
     var attachmentSettings = false
 
     // Native selection moves are not a source change. Publishing them here
@@ -107,7 +122,15 @@ public final class VaultSession {
         if let errorDocument, buffer(errorDocument).dirty { return errorDocument }
         return VaultDocument.allCases.first { buffer($0).dirty }
     }
-    var materialsInSelectedGroup: [VaultAttachment] { selectedGroup.map { group in assets.filter { $0.group == group } } ?? assets }
+    var materialsInSelectedGroup: [VaultAttachment] {
+        let query = materialSearch.trimmed
+        guard selectedGroup != nil || !query.isEmpty else { return assets }
+        return assets.filter { asset in
+            (selectedGroup == nil || asset.group == selectedGroup) &&
+            (query.isEmpty || asset.filename.localizedStandardContains(query) ||
+             asset.group.label.localizedStandardContains(query))
+        }
+    }
     private func storedBuffer(_ part: VaultDocument) -> EditorBuffer? {
         part == .requirement ? requirementBuffer : promptBuffer
     }
@@ -229,6 +252,12 @@ public final class VaultSession {
     }
 
     func beginCreation(in parent: String?) { if progress == nil { inline = InlineCreation(parent: parent) } }
+    func beginRename(_ project: VaultProject) {
+        if progress == nil { inline = InlineCreation(parent: nil, intent: .renameProject(project), name: project.name) }
+    }
+    func beginRename(_ demand: VaultDemand) {
+        if progress == nil { inline = InlineCreation(parent: demand.project, intent: .renameDemand(demand), name: demand.name) }
+    }
     func cancelCreation() { inline = nil }
 
     func finishCreation() {
@@ -236,14 +265,30 @@ public final class VaultSession {
         do {
             try ensureIdle()
             try flush()
-            if let project = inline.parent {
-                let new = try store.createDemand(inline.name, in: project)
+            switch inline.intent {
+            case .create:
+                if let project = inline.parent {
+                    let new = try store.createDemand(inline.name, in: project)
+                    tree = try Self.scan(store)
+                    try select(new)
+                } else {
+                    let new = try store.createProject(inline.name)
+                    tree = try Self.scan(store)
+                    unselect(project: new.id)
+                }
+            case .renameProject(let old):
+                let shown = demand
+                let new = try store.renameProject(old, to: inline.name)
                 tree = try Self.scan(store)
-                try select(new)
-            } else {
-                let new = try store.createProject(inline.name)
+                if let shown, shown.project == old.name {
+                    try select(.init(project: new.name, name: shown.name))
+                } else if projectID == old.name { try selectProject(new.name) }
+                notify("项目已重命名；相对附件引用未改动。")
+            case .renameDemand(let old):
+                let new = try store.renameDemand(old, to: inline.name)
                 tree = try Self.scan(store)
-                unselect(project: new.id)
+                if demand == old { try select(new) }
+                notify("需求已重命名；正文与 Prompt 历史未改动。")
             }
             self.inline = nil
         } catch {
@@ -286,6 +331,8 @@ public final class VaultSession {
                                      : current.text.utf16.count
         return NSRange(location: max(0, point), length: 0)
     }
+    func toggleMaterialsFromToolbar() { materialToggleSerial &+= 1 }
+
     func focus(_ part: VaultDocument) { if focused != part { focused = part } }
 
     public func saveWorkingFiles() { perform { try flush() } }
@@ -365,10 +412,16 @@ public final class VaultSession {
         materialSelection = []
         materialReveal = nil
         materialPreview = nil
+        pendingMaterialTransfer = nil
+        materialReferenceSearch = nil
+        requestedHistoryVersion = nil
+        requestedEditorFocus = nil
         focused = .requirement
         selectionID = UUID()
         versionRows = []
         assets = []
+        materialSizes = [:]
+        materialSearch = ""
         selectedGroup = nil
         materialProblem = nil
         preview = nil
@@ -410,12 +463,15 @@ public final class VaultSession {
     func loadAttachments() {
         guard progress == nil, let project, let store, demand != nil else { return }
         do {
-            assets = try store.attachments(in: project.name)
+            let materials = try store.materials(in: project.name)
+            assets = materials.map(\.attachment)
+            materialSizes = Dictionary(uniqueKeysWithValues: materials.map { ($0.id, $0.bytes) })
             materialProblem = nil
             if let selectedGroup, !assets.contains(where: { $0.group == selectedGroup }) { self.selectedGroup = nil }
             chooseMaterials(materialSelection)
         } catch {
             assets = []
+            materialSizes = [:]
             selectedGroup = nil
             materialSelection = []
             materialProblem = error.localizedDescription
@@ -424,6 +480,11 @@ public final class VaultSession {
 
     func chooseGroup(_ group: VaultAttachmentGroup?) {
         selectedGroup = group
+        chooseMaterials(materialSelection)
+    }
+
+    func filterMaterials(_ value: String) {
+        materialSearch = value
         chooseMaterials(materialSelection)
     }
 
@@ -708,19 +769,39 @@ extension VaultSession {
         return true
     }
 
-    /// A material marker is terminal, including expired tokens and other
-    /// projects. Its ordinary file representation is for external apps only.
-    func pasteCopiedMaterials(_ board: NSPasteboard, at range: NSRange, into part: VaultDocument, selection: UUID) -> Bool {
-        guard board.availableType(from: [AttachmentClipboard.materialCopyType]) != nil else { return false }
+    /// A private marker is terminal, including expired tokens and other
+    /// projects. Its file URLs are for other apps and never imported implicitly.
+    func pasteCopiedMaterials(_ board: NSPasteboard, at range: NSRange, into part: VaultDocument, selection: UUID,
+                              includeEditorCopies: Bool = false) -> Bool {
+        let types = [AttachmentClipboard.materialCopyType, AttachmentClipboard.privateType]
+        guard let type = board.availableType(from: types) else { return false }
         guard mayInsertMaterials(into: part, selection: selection),
               let store, let demand, let editor = materialEditor(in: part, selection: selection) else {
             if selectionID == selection { notify("目标编辑区尚未就绪或只读，未粘贴。") }
             return true
         }
-        guard let ticket = AttachmentClipboard.recognized(on: board, type: AttachmentClipboard.materialCopyType),
-              ticket.vault.root == store.root, ticket.demand.project == demand.project else {
-            notify("不能粘贴跨项目或已失效的材料引用。"); return true
+        guard let ticket = AttachmentClipboard.recognized(on: board, type: type),
+              (1...MaterialLinkEdit.limit).contains(ticket.references.count) else {
+            notify("材料剪贴板已失效，请重新复制。")
+            return true
         }
+        guard ticket.vault.root == store.root, ticket.demand.project == demand.project else {
+            guard let ids = ticket.identities, ids.count == ticket.references.count,
+                  let landing = MarkdownEditorAccess.referenceLanding(in: editor, at: NSMaxRange(range), block: true),
+                  buffer(part).text.utf8.elementsEqual(editor.string.utf8) else {
+                notify("跨项目粘贴需要重新复制并验证原件，未导入。")
+                return true
+            }
+            pendingMaterialTransfer = .init(
+                source: .init(vault: ticket.vault, demand: ticket.demand, references: ticket.references, identities: ids),
+                destination: demand, part: part, selection: selection,
+                revision: buffer(part).revision, landing: landing.index
+            )
+            return true
+        }
+        // Native object paste preserves the source spelling. On the material
+        // shelf use the canonical relative link instead.
+        if type == AttachmentClipboard.privateType && !includeEditorCopies { return false }
         let files = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
         let chosen = ticket.references.compactMap { VaultMarkdownPath.referenceID($0.href).flatMap { files[$0] } }
         guard chosen.count == ticket.references.count, !chosen.isEmpty,
@@ -730,6 +811,39 @@ extension VaultSession {
         }
         _ = insertMaterials(chosen, into: part, selection: selection, landing: landing)
         return true
+    }
+
+    func confirmMaterialTransfer(_ request: PendingMaterialTransfer) {
+        if let pendingMaterialTransfer, pendingMaterialTransfer.id != request.id { return }
+        pendingMaterialTransfer = nil
+        let part = request.part
+        guard demand == request.destination, let store, let editor = materialEditor(in: part, selection: request.selection),
+              buffer(part).revision == request.revision, buffer(part).text.utf8.elementsEqual(editor.string.utf8) else {
+            notify("确认期间需求或文字已变化，请重新粘贴。"); return
+        }
+        do { try flush(part) }
+        catch { self.error = error.localizedDescription; return }
+        guard let shown = buffer(part).baseline else { return }
+        importing = part
+        progress = "正在校验并导入跨项目附件"
+        Task { [weak self] in
+            guard let self else { return }
+            let work = Task.detached(priority: .userInitiated) {
+                try request.source.copy(to: store, demand: request.destination, document: part,
+                                        at: request.landing, expecting: shown)
+            }
+            do {
+                let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                guard !Task.isCancelled, self.store === store, selectionID == request.selection else {
+                    importing = nil; progress = nil; return
+                }
+                applyAttachment(result, previous: shown, to: part)
+                notify(result.insertedLinks == 0 ? "已有相同附件引用；没有重复导入。" : "已导入并链接 \(result.insertedLinks) 项材料")
+            } catch is CancellationError {}
+            catch { errorDocument = part; self.error = error.localizedDescription }
+            importing = nil; progress = nil
+            loadAttachments()
+        }
     }
 
     func queueMaterialCopy(_ assets: [VaultAttachment], mode: MaterialCopy, to board: NSPasteboard) {
@@ -767,6 +881,36 @@ extension VaultSession {
         catch { if !Task.isCancelled, selectionID == selection { self.error = error.localizedDescription } }
     }
 
+    func inspectMaterialReferences(_ asset: VaultAttachment) {
+        guard demand != nil, assets.contains(asset) else { return }
+        materialReferenceSearch = .init(asset: asset, selection: selectionID)
+    }
+
+    func openMaterialReference(_ entry: MaterialReferenceLocation, asset: VaultAttachment, selection: UUID) throws {
+        guard selectionID == selection, let store, let demand, entry.demand.project == demand.project else { return }
+        try ensureIdle()
+        _ = try store.attachmentInfo(asset.materialReference, demand: entry.demand)
+        try select(entry.demand)
+        if let version = entry.version {
+            // On another demand the Prompt pane remounts. It consumes this
+            // request in onAppear, not via a stale popover action.
+            try showVersion(version)
+            requestedHistoryVersion = version
+            editorRevealSerial &+= 1
+        } else {
+            let source = buffer(entry.part).text
+            let verified = StandardMarkdownInspection.links(in: source).filter { VaultMarkdownPath.referenceID($0.href) == asset.id }
+            guard let hit = verified.first(where: { $0.range == entry.range }) ??
+                verified.min(by: { abs($0.range.location - entry.range.location) < abs($1.range.location - entry.range.location) }) else {
+                notify("引用在查找后已更改。"); return
+            }
+            requestCaret(hit.range, in: entry.part)
+            focus(entry.part)
+            requestedEditorFocus = entry.part
+            editorRevealSerial &+= 1
+        }
+    }
+
     func previewMaterials(_ assets: [VaultAttachment]) {
         guard demand != nil, let first = assets.first else { return }
         let shown = assets.allSatisfy { $0.group == .images } ? assets : [first]
@@ -786,6 +930,7 @@ extension VaultSession {
                 if !assets.contains(asset) { loadAttachments() }
                 guard assets.contains(asset) else { throw VaultError.missing }
                 if let selectedGroup, selectedGroup != asset.group { self.selectedGroup = nil }
+                if !materialsInSelectedGroup.contains(asset) { materialSearch = "" }
                 chooseMaterials([asset.id])
                 dockOpen = true
                 materialReveal = .init(assetID: asset.id)

@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
         let demand: VaultDemand
         let references: [MarkdownReference]
         var spellings: [String]? = nil
+        var identities: [AttachmentContentID]? = nil
     }
 
     struct Payload: Sendable {
@@ -57,7 +58,10 @@ import UniformTypeIdentifiers
     static func publish(_ values: [Payload], ticket: Ticket, to board: NSPasteboard,
                         type: NSPasteboard.PasteboardType = privateType) -> Bool {
         guard !values.isEmpty else { return false }
-        let uid = issue(ticket, type: type)
+        guard ticket.references.count == values.count else { return false }
+        var verified = ticket
+        verified.identities = values.map(\.file.contentID)
+        let uid = issue(verified, type: type)
         let items = values.enumerated().map { index, item -> NSPasteboardItem in
             let paste = NSPasteboardItem()
             paste.setString(item.file.url.absoluteString, forType: .fileURL)
@@ -72,9 +76,12 @@ import UniformTypeIdentifiers
         return board.writeObjects(items)
     }
 
-    static func copyText(_ content: String, to board: NSPasteboard) {
+    @discardableResult
+    static func copyText(_ content: String, to board: NSPasteboard) -> Bool {
+        let value = NSPasteboardItem()
+        guard value.setString(content, forType: .string) else { return false }
         board.clearContents()
-        board.setString(content, forType: .string)
+        return board.writeObjects([value])
     }
 
     private nonisolated static func compatibilityPNG(_ image: OriginalImage, budget: Int) -> Data? {
