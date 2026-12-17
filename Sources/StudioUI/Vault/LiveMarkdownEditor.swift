@@ -142,6 +142,12 @@ private struct AttachmentEditorSurface: View {
                 session.startPaste(urls.map(VaultImport.file), at: range, into: part, selection: selection)
                 return true
             }
+            host.dropImage = { pasteboard, range in
+                guard selection == session.selectionID, session.progress == nil,
+                      let files = VaultPasteboard.attachments(from: pasteboard), !files.isEmpty else { return false }
+                session.startPaste(files, at: range, into: part, selection: selection)
+                return true
+            }
             host.dropObject = { sender, range in interactions.drop(sender, at: range) }
         }
         view.standardHost = host

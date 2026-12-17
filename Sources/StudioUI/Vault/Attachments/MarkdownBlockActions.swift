@@ -16,8 +16,11 @@ extension AttachmentInteraction {
         let editable = view.isEditable && version == nil
         if block.kind == .table {
             let copy = [
-                action("复制单元格", "doc.on.doc") { $0.copyTable(block, view: view, whole: false) },
-                action("复制表格 TSV") { $0.copyTable(block, view: view, whole: true) },
+                action("复制单元格或选区", "doc.on.doc") { $0.copyTable(block, view: view, format: .selection) },
+                .init("复制整表", icon: "tablecells", children: [
+                    action("Markdown") { $0.copyTable(block, view: view, format: .markdown) },
+                    action("TSV") { $0.copyTable(block, view: view, format: .tsv) },
+                ]),
             ]
             guard editable else { return copy }
             return copy + [.init("表格操作", icon: "tablecells", children: [
@@ -165,16 +168,19 @@ extension AttachmentInteraction {
                                                        replacement: parsed.markdown, action: "编辑 Markdown 表格")
     }
 
-    private func copyTable(_ requested: MarkdownRegion, view: NSTextView, whole: Bool) {
-        guard let block = currentRegion(requested, in: view),
-              let table = MarkdownTableEdit((view.string as NSString).substring(with: block.range)) else { return }
-        if whole {
+    private enum TableCopy { case selection, markdown, tsv }
+
+    private func copyTable(_ requested: MarkdownRegion, view: NSTextView, format: TableCopy) {
+        guard let block = currentRegion(requested, in: view) else { return }
+        let exact = (view.string as NSString).substring(with: block.range)
+        if format == .markdown { AttachmentClipboard.copyText(exact, to: .general); return }
+        guard let table = MarkdownTableEdit(exact) else { return }
+        if format == .tsv {
             AttachmentClipboard.copyText(PreviewTable.serialized(table.rows, delimiter: "\t"), to: .general)
             return
         }
         let selection = view.selectedRange()
-        let cells = MarkdownEditorAccess.tableCellPositions(in: view.string, table: block)
-        let hit = cells.filter { NSLocationInRange($0.offset, selection) }
+        let hit = MarkdownEditorAccess.tableSelectedCells(in: view.string, table: block, selection: selection)
         if let minR = hit.map(\.row).min(), let maxR = hit.map(\.row).max(),
            let minC = hit.map(\.column).min(), let maxC = hit.map(\.column).max() {
             guard maxR < table.rows.count, maxC < table.alignments.count else { return }

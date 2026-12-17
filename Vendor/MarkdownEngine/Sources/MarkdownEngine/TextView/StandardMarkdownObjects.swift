@@ -30,6 +30,7 @@ public enum MarkdownObjectCommand {
     public var blockToolbar: ((MarkdownRegion, NSTextView) -> [MarkdownObjectAction])?
     public var resize: ((MarkdownLinkEvent, CGFloat, Bool, NSTextView) -> Void)?
     public var drag: (([MarkdownLinkEvent], NSEvent, NSTextView) -> Bool)?
+    public var canGroup: ((MarkdownLinkEvent, MarkdownLinkEvent) -> Bool)?
     public init() {}
 }
 
@@ -48,7 +49,7 @@ extension NSAttributedString.Key {
     var toolbarLink: MarkdownLinkEvent?
     var toolbarRegion: MarkdownRegion?
     var hide: DispatchWorkItem?
-    var press: NSPoint?
+    var press: (point: NSPoint, collapseTo: MarkdownLinkEvent?)?
 }
 
 @MainActor final class ObjectOutline: NSView {
@@ -223,6 +224,7 @@ extension NativeTextView {
             return true
         }
         guard let link = standardObject(at: point) else {
+            if selectNarrowTableCell(at: point) { return true }
             if let local = objects.source {
                 let region = MarkdownLinkEvent(href: "", label: "", range: local, image: false)
                 if referenceBox(region, preferPhoto: false)?.insetBy(dx: -2, dy: -2).contains(point) != true {
@@ -240,21 +242,27 @@ extension NativeTextView {
             return true
         }
         let flags = event.modifierFlags.intersection([.command, .shift])
-        if flags.contains(.shift), let anchor = objects.selectionAnchor {
+        let grouping = standardHost?.objects?.canGroup
+        let collapseOnMouseUp = flags.isEmpty && objects.selected.count > 1 && objects.selected.contains(link)
+        if flags.contains(.shift), let anchor = objects.selectionAnchor, grouping?(anchor, link) != false {
             let start = min(anchor.range.location, link.range.location)
             let end = max(NSMaxRange(anchor.range), NSMaxRange(link.range))
-            setObjectSelection(objectReferences(in: NSRange(location: start, length: end - start)))
+            setObjectSelection(objectReferences(in: NSRange(location: start, length: end - start))
+                .filter { grouping?(anchor, $0) != false })
         } else if flags.contains(.command) {
-            let already = objects.selected.contains(link)
-            setObjectSelection(already ? objects.selected.filter { $0 != link } :
-                (objects.selected + [link]).sorted { $0.range.location < $1.range.location })
+            let family = objects.selected.filter { grouping?($0, link) != false }
+            let already = family.contains(link)
+            setObjectSelection(already ? family.filter { $0 != link } :
+                (family + [link]).sorted { $0.range.location < $1.range.location })
             objects.selectionAnchor = link
         } else {
             if !objects.selected.contains(link) { setObjectSelection([link]) }
             objects.selectionAnchor = link
         }
         setSelectedRange(NSRange(location: link.range.location, length: 0))
-        if flags.isEmpty, standardHost?.objects?.drag != nil { objects.press = event.locationInWindow }
+        if !flags.contains(.command), standardHost?.objects?.drag != nil {
+            objects.press = (event.locationInWindow, collapseOnMouseUp ? link : nil)
+        }
         return true
     }
 
@@ -411,6 +419,7 @@ extension NativeTextView {
         for action in controls {
             let button = ObjectToolbarButton()
             button.bezelStyle = .inline
+            button.isEnabled = action.perform != nil || !action.children.isEmpty
             button.setAccessibilityLabel(action.title)
             button.toolTip = action.title
             if let icon = action.icon, let image = NSImage(systemSymbolName: icon, accessibilityDescription: action.title) {
@@ -441,7 +450,36 @@ extension NativeTextView {
 
     func blockAtPoint(_ viewPoint: NSPoint) -> MarkdownRegion? {
         guard objectInteractionAvailable, visibleRect.contains(viewPoint) else { return nil }
+        if let overlay = wideTableOverlays.values.first(where: { $0.bounds.contains($0.convert(viewPoint, from: self)) }) {
+            return currentRichBlock(at: overlay.anchorTextLocation)
+        }
         return currentRichBlock(at: characterIndexForInsertion(at: viewPoint))
+    }
+
+    @discardableResult
+    func selectRenderedTableCell(_ cell: (row: Int, column: Int), at offset: Int) -> Bool {
+        guard objectInteractionAvailable, isEditable, let region = currentRichBlock(at: offset),
+              region.kind == .table else { return false }
+        let row = MarkdownEditorAccess.tableCells(in: string, table: region).filter { $0.row == cell.row }
+        guard let next = row.first(where: { $0.column == cell.column }) ?? row.last else { return false }
+        if objects.source != nil { objectSource(nil) }
+        setObjectSelection([]); clearObjectToolbar()
+        window?.makeFirstResponder(self)
+        setSelectedRange(NSRange(location: next.range.location, length: 0))
+        return true
+    }
+
+    private func selectNarrowTableCell(at point: NSPoint) -> Bool {
+        guard let region = blockAtPoint(point), region.kind == .table, let store = textStorage,
+              NSMaxRange(region.header) <= store.length,
+              let box = referenceBox(MarkdownLinkEvent(href: "", label: "", range: region.header, image: false)),
+              box.contains(point) else { return false }
+        var geometry: MarkdownTableGeometry?
+        store.enumerateAttribute(.markdownTableGeometry, in: region.header) { value, _, stop in
+            if let shape = value as? MarkdownTableGeometry { geometry = shape; stop.pointee = true }
+        }
+        guard let cell = geometry?.cell(at: NSPoint(x: point.x - box.minX, y: point.y - box.minY)) else { return false }
+        return selectRenderedTableCell(cell, at: region.range.location)
     }
 
     private func blockAtSelection() -> MarkdownRegion? {
@@ -468,6 +506,9 @@ extension NativeTextView {
 
     private func blockBox(_ region: MarkdownRegion) -> NSRect? {
         let location = region.header.location
+        if let overlay = wideTableOverlays.values.first(where: { NSLocationInRange($0.anchorTextLocation, region.range) }) {
+            return convert(overlay.bounds, from: overlay).intersection(visibleRect)
+        }
         if let box = referenceBox(MarkdownLinkEvent(href: "", label: "", range: region.header, image: false)),
            box.intersects(visibleRect) { return box }
         // For a tall scrollable block, pin the single toolbar to the visible
@@ -483,8 +524,9 @@ extension NativeTextView {
         let caret = selectedRange().location
         let cells = MarkdownEditorAccess.tableCellPositions(in: store.string, table: region)
         let next = backward ? cells.last(where: { $0.offset < caret }) : cells.first(where: { $0.offset > caret })
-        guard let next else { return false }
-        setSelectedRange(NSRange(location: next.offset, length: 0))
+        guard !cells.isEmpty else { return false }
+        let destination = next?.offset ?? (backward ? region.range.location : NSMaxRange(region.range))
+        setSelectedRange(NSRange(location: destination, length: 0))
         scrollRangeToVisible(selectedRange())
         return true
     }
@@ -596,13 +638,14 @@ extension MarkdownEditorAccess {
     public static func replaceObjectPair(left: NSTextView, right: NSTextView,
                                          leftMutation: MarkdownTextMutation, rightMutation: MarkdownTextMutation,
                                          canApply: @escaping () -> Bool = { true },
+                                         applied: @escaping (Bool) -> Void = { _ in },
                                          blocked: @escaping () -> Void) -> Bool {
         guard left !== right, leftMutation.range.location <= left.string.utf16.count,
             NSMaxRange(leftMutation.range) <= left.string.utf16.count,
             rightMutation.range.location <= right.string.utf16.count,
             NSMaxRange(rightMutation.range) <= right.string.utf16.count else { return false }
         let edit = PairedObjectEdit(left, right, leftMutation: leftMutation, rightMutation: rightMutation,
-                                   canApply: canApply, blocked: blocked)
+                                   canApply: canApply, applied: applied, blocked: blocked)
         return edit.schedule()
     }
 
@@ -630,15 +673,17 @@ extension MarkdownEditorAccess {
     let leftAfter: String
     let rightAfter: String
     let canApply: () -> Bool
+    let applied: (Bool) -> Void
     let blocked: () -> Void
 
     init(_ left: NSTextView, _ right: NSTextView, leftMutation: MarkdownTextMutation,
-         rightMutation: MarkdownTextMutation, canApply: @escaping () -> Bool, blocked: @escaping () -> Void) {
+         rightMutation: MarkdownTextMutation, canApply: @escaping () -> Bool,
+         applied: @escaping (Bool) -> Void, blocked: @escaping () -> Void) {
         self.left = left; self.right = right
         leftBefore = left.string; rightBefore = right.string
         leftAfter = (leftBefore as NSString).replacingCharacters(in: leftMutation.range, with: leftMutation.replacement)
         rightAfter = (rightBefore as NSString).replacingCharacters(in: rightMutation.range, with: rightMutation.replacement)
-        self.canApply = canApply; self.blocked = blocked
+        self.canApply = canApply; self.applied = applied; self.blocked = blocked
     }
 
     func schedule() -> Bool {
@@ -695,6 +740,7 @@ extension MarkdownEditorAccess {
         let appliedRight = appliedLeft && replace(right, fromR, toR)
         if appliedLeft && !appliedRight { _ = replace(left, toL, fromL) }
         guard appliedRight else { blocked(); return false }
+        applied(forward)
         MarkdownEditorAccess.registerObjectUndo(in: manager, name: "跨编辑器移动附件") {
             manager.registerUndo(withTarget: left) { [pair = self] _ in
                 MainActor.assumeIsolated { _ = pair.apply(forward: !forward) }

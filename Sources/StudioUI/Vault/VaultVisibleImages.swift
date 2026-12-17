@@ -35,6 +35,7 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
     private var generation = 0
     private var assetInfo: [String: AttachmentInfo] = [:]
     private var checking: Set<String> = []
+    private var failedAccess: [String: TimeInterval] = [:]
     private var thumbnails: Set<String> = []
     private var thumbnailJobs: [String: QLThumbnailGenerator.Request] = [:]
     private var noThumbnail: Set<String> = []
@@ -70,7 +71,8 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
     @MainActor func resume() { lock.withLock { closed = false } }
     var defaultSize: AttachmentDisplayMode { lock.withLock { defaultMode } }
     var catalog: PresentationCatalog { lock.withLock { ledger.catalog } }
-    var hasOverrides: Bool { lock.withLock { ledger.hasOverrides } }
+    var hasPresentationHistory: Bool { lock.withLock { ledger.hasOverrides || !earlierCatalogs.isEmpty } }
+    func discard(_ ids: Set<UUID>) { lock.withLock { ledger.discard(ids) } }
     var hasBlockPresentation: Bool { lock.withLock { ledger.hasBlockPresentation } }
 
     func setDefault(_ mode: AttachmentDisplayMode) { lock.withLock { defaultMode = mode } }
@@ -125,11 +127,17 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
     func appearance(for link: MarkdownLinkEvent, visible: Bool) -> MarkdownObjectAppearance? {
         let selected = style(link)?.mode ?? (link.image ? defaultSize : .card)
         if link.image {
-            if selected == .title { return .badge(title: "▧ " + link.title, subtitle: nil) }
+            if selected == .title {
+                let unavailable = link.isVaultAttachment && !originalAvailable(link, allowRequest: visible)
+                return .badge(title: "▧ " + link.title, subtitle: unavailable ? placeholderStatus(for: link) : nil)
+            }
             return .photo(fraction: CGFloat(selected.fraction ?? 0.65), width: selected == .custom ? style(link)?.width.map { CGFloat($0) } : nil)
         }
         guard link.isVaultAttachment else { return nil }
-        if selected == .title { return .badge(title: link.title, subtitle: nil) }
+        if selected == .title {
+            let unavailable = !originalAvailable(link, allowRequest: visible)
+            return .badge(title: link.title, subtitle: unavailable ? placeholderStatus(for: link) : nil)
+        }
         if visible { requestInfo(link) }
         let info = lock.withLock { assetInfo[link.href] }
         let error = lock.withLock { problem[link.href] }
@@ -156,7 +164,7 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
         guard let info else { return nil }
         Self.workers.addOperation { [weak self] in
             guard let self, !lock.withLock({ closed }) else { return }
-            let lease = try? AttachmentPreviewLease(info: info, reference: link.reference, vault: vault, demand: demand)
+            let lease = try? AttachmentPreviewLease(info: info, reference: link.reference, vault: vault, demand: demand, limit: 32 * 1024 * 1024)
             guard let lease else { finishThumbnail(link, key: key, representation: nil); return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.lock.withLock({ self.closed }) else { return }
@@ -192,10 +200,18 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
         }
     }
 
+    /// An unresolved original can still be explicitly invoked; those commands
+    /// always revalidate. A known unreadable one only offers recovery actions.
+    func originalAvailable(_ link: MarkdownLinkEvent, allowRequest: Bool = true) -> Bool {
+        if allowRequest { requestInfo(link) }
+        return lock.withLock { failedAccess[link.href, default: 0] <= ProcessInfo.processInfo.systemUptime }
+    }
+
     private func requestInfo(_ link: MarkdownLinkEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
         let queued = lock.withLock {
-            guard !closed, checking.count < 16, assetInfo[link.href] == nil, problem[link.href] == nil,
-                  !checking.contains(link.href) else { return false }
+            guard !closed, checking.count < 16, assetInfo[link.href] == nil,
+                  failedAccess[link.href, default: 0] <= now, !checking.contains(link.href) else { return false }
             checking.insert(link.href)
             return true
         }
@@ -208,8 +224,13 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
                 if self.assetInfo.count >= 128 { self.assetInfo.removeAll(keepingCapacity: true) }
                 if self.problem.count >= 128 { self.problem.removeAll(keepingCapacity: true) }
                 switch result {
-                case .success(let info): self.assetInfo[link.href] = info
-                case .failure(let error): self.problem[link.href] = error.localizedDescription
+                case .success(let info):
+                    self.assetInfo[link.href] = info
+                    if self.failedAccess.removeValue(forKey: link.href) != nil { self.problem[link.href] = nil }
+                case .failure(let error):
+                    if self.failedAccess.count >= 128 { self.failedAccess.removeAll(keepingCapacity: true) }
+                    self.failedAccess[link.href] = ProcessInfo.processInfo.systemUptime + 15
+                    self.problem[link.href] = error.localizedDescription
                 }
             }
             DispatchQueue.main.async { [weak self] in

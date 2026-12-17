@@ -150,6 +150,10 @@ public struct PresentationReferenceLedger: Sendable {
                                                      entry.presentation)
     }
 
+    public mutating func discard(_ ids: Set<UUID>) {
+        records = records.filter { !ids.contains($0.value.id) }
+    }
+
     public var hasOverrides: Bool { !records.isEmpty }
     public var hasBlockPresentation: Bool { records.values.contains { $0.kind.hasPrefix("block:") } }
     public func isCurrent(_ text: String) -> Bool { source?.utf8.elementsEqual(text.utf8) == true }

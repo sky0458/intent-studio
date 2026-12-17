@@ -9,6 +9,7 @@
 //
 
 import AppKit
+import SwiftUI
 import Testing
 @testable import MarkdownEngine
 
@@ -125,5 +126,51 @@ struct TableCellSourceTests {
         )
         #expect(!handled)
         #expect(tv.string == source)
+    }
+}
+
+extension TableCellSourceTests {
+    @Test func paintedWideTableHitUsesScrolledCellRatherThanSourceAnchor() throws {
+        _ = NSApplication.shared
+        let name = "触发横向滚动的中文无空格表头"
+        let labels = (0..<6).map { name + String(repeating: "Q", count: 18) + String($0) }
+        let source = "# 标题\n\n| " + labels.joined(separator: " | ") + " |\n|---|---|---|---|---|---|\n"
+            + "| 第零 | 第一 | 第二 | 第三 | 第四 | 第五 |\n\n尾部\n"
+        var cfg = MarkdownEditorConfiguration.default
+        cfg.standardMarkdownOnly = true
+        cfg.interactiveObjects = true
+        let frame = NSRect(x: 0, y: 0, width: 620, height: 440)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let housing = NSHostingView(rootView: NativeTextViewWrapper(text: .constant(source), configuration: cfg, documentId: "wide-hit"))
+        window.contentView = housing
+        housing.frame = frame
+        housing.layoutSubtreeIfNeeded()
+        func find(_ view: NSView) -> NativeTextView? {
+            if let text = view as? NativeTextView { return text }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        let editor = try #require(find(housing))
+        editor.ensureVisibleLayout()
+        editor.updateWideTableOverlays(immediately: true)
+        let overlay = try #require(editor.wideTableOverlays.values.first)
+        let geometry = try #require(overlay.cellGeometry)
+        let imageView = try #require(overlay.documentView as? WideTableImageView)
+        let point = NSPoint(x: (geometry.columns[4] + geometry.columns[5]) / 2,
+                            y: (geometry.rows[1] + geometry.rows[2]) / 2)
+        #expect(point.x > overlay.bounds.width)
+        overlay.horizontalOffset = point.x - 120
+        let click = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: imageView.convert(point, to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        imageView.mouseDown(with: click)
+        #expect(editor.selectedRange().location == (source as NSString).range(of: "第四").location)
+        #expect(editor.string == source)
+        let forward = try #require(editor.delegate)
+        #expect(forward.textView?(editor, doCommandBy: #selector(NSResponder.insertTab(_:))) == true)
+        #expect(editor.selectedRange().location == (source as NSString).range(of: "第五").location)
+        #expect(forward.textView?(editor, doCommandBy: #selector(NSResponder.insertBacktab(_:))) == true)
+        #expect(editor.selectedRange().location == (source as NSString).range(of: "第四").location)
     }
 }

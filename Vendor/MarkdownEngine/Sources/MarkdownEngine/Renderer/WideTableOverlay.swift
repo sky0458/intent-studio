@@ -50,6 +50,7 @@ final class WideTableOverlay: NSScrollView {
 
     private let tableImageView: WideTableImageView
     private var image: NSImage
+    var cellGeometry: MarkdownTableGeometry?
 
     /// An image view turns its whole image into a bitmap as soon as it has one, off
     /// screen or hidden too, so a table gets its image only near the viewport (#227).
@@ -139,6 +140,10 @@ final class WideTableOverlay: NSScrollView {
         }
     }
 
+    func cell(at point: NSPoint) -> (row: Int, column: Int)? {
+        cellGeometry?.cell(at: point)
+    }
+
     var horizontalOffset: CGFloat {
         get { contentView.bounds.origin.x }
         set {
@@ -158,6 +163,7 @@ final class WideTableOverlay: NSScrollView {
 final class WideTableImageView: NSImageView {
 
     weak var ownerOverlay: WideTableOverlay?
+    override var isFlipped: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         guard let overlay = ownerOverlay,
@@ -166,6 +172,8 @@ final class WideTableImageView: NSImageView {
             return
         }
         let location = overlay.anchorTextLocation
+        if let cell = overlay.cell(at: convert(event.locationInWindow, from: nil)),
+           textView.selectRenderedTableCell(cell, at: location) { return }
         let docLen = (textView.string as NSString).length
         guard location >= 0, location <= docLen else {
             super.mouseDown(with: event)
@@ -304,6 +312,7 @@ extension NativeTextView {
                     effectiveRange: nil
                   ) as? NSImage else { continue }
             seenSourceIDs.insert(sourceID)
+            let cells = storage.attribute(.markdownTableGeometry, at: attrRange.location, effectiveRange: nil) as? MarkdownTableGeometry
 
             let anchorRect = bridge.boundingRect(forCharacterRange: attrRange, in: container)
             guard !anchorRect.isEmpty else { continue }
@@ -330,12 +339,14 @@ extension NativeTextView {
                 }
                 existing.leftContentInset = leftContentInset
                 existing.updateImage(image)
+                existing.cellGeometry = cells
                 existing.anchorTextLocation = attrRange.location
             } else {
                 let overlay = WideTableOverlay(
                     sourceID: sourceID, image: image,
                     ownerTextView: self, anchorLocation: attrRange.location
                 )
+                overlay.cellGeometry = cells
                 overlay.frame = overlayFrame
                 overlay.leftContentInset = leftContentInset
                 host.addSubview(overlay)

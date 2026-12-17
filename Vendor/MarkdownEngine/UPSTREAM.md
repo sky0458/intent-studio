@@ -28,3 +28,9 @@ a host for media/card or rich-block presentation without knowing any project or
 vault type. No VaultStore, network fetch, application identity, or private
 document syntax is added to the engine. Intent Studio own data, clipboard
 ticketing, and preview policy remain in StudioCore/StudioUI.
+
+V4.1 source audit: shared the raster table's cell edges with native hit testing
+(including horizontally scrolled tables), unified cell source ranges, kept a
+terminal reject state for stale trusted drags, and refined attachment grouping.
+No vault, workbook, preview, or product-specific clipboard dependencies enter
+MarkdownEngine.

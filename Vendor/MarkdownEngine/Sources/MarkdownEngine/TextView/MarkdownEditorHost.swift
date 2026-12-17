@@ -34,12 +34,16 @@ public struct MarkdownSourceSelection: Sendable {
     public var selected: ((NSRange) -> Void)?
     public var paste: ((NSPasteboard, NSRange) -> Bool)?
     public var drop: (([URL], NSRange) -> Bool)?
-    public var dropObject: ((NSDraggingInfo, NSRange) -> Bool)?
+    public var dropImage: ((NSPasteboard, NSRange) -> Bool)?
+    public var dropObject: ((NSDraggingInfo, NSRange) -> MarkdownObjectDrop)?
     public var objects: MarkdownObjectHost?
     public var mounted: ((NSTextView) -> Void)?
 
     public init() {}
 }
+
+/// A rejected trusted drag is terminal; do not reinterpret its file URLs as a new import.
+public enum MarkdownObjectDrop: Equatable { case unhandled, accepted, rejected }
 
 public struct MarkdownLinkEvent: Sendable, Hashable {
     public let href: String

@@ -16,6 +16,9 @@ import SwiftUI
         var persistedSize = false
         var historyUnchanged = false
         var pairedUndo = false
+        var rangesSkipWebLinks = false
+        var multiClipboard = false
+        var staleDropRefused = false
         var selectionCallMS: [Double] = []
     }
 
@@ -46,12 +49,12 @@ import SwiftUI
         let imported = try store.paste([.file(source)], at: NSRange(location: 0, length: 0), into: demand,
                                        expecting: store.read(.requirement, of: demand))
         guard let original = imported.assets.first else { throw VaultError.missing }
-        let body = "\(original.markdown)\n\n中间文本 👩🏽‍💻。\n\n\(original.markdown)\n\n末尾\n"
+        let body = "\(original.markdown)\n\n中间文本 👩🏽‍💻。\n\n[外部链接](https://example.invalid/)\n\n\(original.markdown)\n\n末尾\n"
         let prompt = "## Prompt V1\n\n\(original.markdown)\n\n保留这行。\n"
         _ = try store.save(body, to: .requirement, of: demand, expecting: imported.body)
         let saved = try store.save(prompt, to: .prompt, of: demand, expecting: store.read(.prompt, of: demand))
         let v1 = try store.savePromptVersion(of: demand, expecting: saved)
-        let notes = StandardMarkdownInspection(body).links
+        let notes = StandardMarkdownInspection(body).links.filter(\.image)
         var placements = PresentationReferenceLedger()
         placements.reconcile(body, references: notes.map(\.presentationReference))
         placements.set(.init(.title), for: notes[0].presentationReference)
@@ -96,6 +99,9 @@ import SwiftUI
                 eventNumber: 0, clickCount: count, pressure: 1) else { throw VaultError.damaged("合成原生鼠标事件") }
             let tick = DispatchTime.now().uptimeNanoseconds
             view.mouseDown(with: event)
+            if let up = NSEvent.mouseEvent(with: .leftMouseUp, location: windowPoint, modifierFlags: flags,
+                  timestamp: event.timestamp, windowNumber: window.windowNumber, context: nil,
+                  eventNumber: 0, clickCount: count, pressure: 0) { view.mouseUp(with: up) }
             report.selectionCallMS.append(Double(DispatchTime.now().uptimeNanoseconds - tick) / 1_000_000)
         }
         try await wait {
@@ -112,6 +118,19 @@ import SwiftUI
         try click(notes[1], count: 1, flags: .command, in: requirement)
         report.selectionCount = MarkdownEditorAccess.interactiveSelection(in: requirement).count
         try checkpoint(report.selectionCount == 2, "Cmd 多选")
+        try click(notes[1], count: 1, in: requirement)
+        try checkpoint(MarkdownEditorAccess.interactiveSelection(in: requirement) == [notes[1]], "普通点击保留了多选")
+        try click(notes[0], count: 1, flags: .shift, in: requirement)
+        report.rangesSkipWebLinks = MarkdownEditorAccess.interactiveSelection(in: requirement) == notes
+        try checkpoint(report.rangesSkipWebLinks, "范围多选把普通超链接纳入附件组")
+        let board = NSPasteboard(name: .init("IntentStudio.V41.Diagnostics.\(UUID())"))
+        defer { board.clearContents() }
+        try checkpoint(MarkdownEditorAccess.routeInteractiveCommand(.copy, in: requirement, to: board), "多对象复制没有路由")
+        try await wait { board.pasteboardItems?.count == 2 }
+        report.multiClipboard = board.pasteboardItems?.count == 2 &&
+            board.pasteboardItems?.allSatisfy { $0.data(forType: .png) == png && $0.string(forType: .fileURL) != nil } == true
+        try checkpoint(report.multiClipboard, "多对象剪贴板没有保留两个原图条目")
+        board.clearContents()
         try click(notes[0], count: 2, in: requirement)
         try checkpoint(MarkdownEditorAccess.interactiveSelection(in: requirement).isEmpty, "双击必须离开对象模式")
         try checkpoint(MarkdownEditorAccess.visibleImage(in: requirement, at: notes[1].range.location) != nil, "局部源码打开了其他图片")
@@ -119,8 +138,6 @@ import SwiftUI
         try checkpoint(requirement.delegate?.textView?(requirement, doCommandBy: #selector(NSResponder.cancelOperation(_:))) == true,
                        "Esc 未退出附件局部源码")
         try click(notes[0], count: 1, in: requirement)
-        let board = NSPasteboard(name: .init("IntentStudio.V41.Diagnostics.\(UUID())"))
-        defer { board.clearContents() }
         try checkpoint(MarkdownEditorAccess.routeInteractiveCommand(.copy, in: requirement, to: board), "对象复制没有路由")
         try await wait { board.data(forType: .png) != nil }
         report.originalBytes = board.data(forType: .png) == png
@@ -172,9 +189,47 @@ import SwiftUI
         try await wait { board.data(forType: .png) != nil }
         report.readingMIMEClipboard = accepted && board.data(forType: .png) == png && !requirement.isEditable
         try checkpoint(report.readingMIMEClipboard, "只读模式应可复制原图而不能编辑")
+        // Build the same drag items the real AppKit session exports. Feed their
+        // native pasteboard to the actual receiver. No pointer event is posted.
+        let sourceController = AttachmentInteraction(vault: store, demand: demand, part: .requirement,
+            version: nil, selection: session.selectionID, session: session, defaultSize: .medium)
+        sourceController.mount(requirement)
+        let out = try sourceController.stageDrag(notes, view: requirement)
+        board.clearContents()
+        try checkpoint(board.writeObjects(out.map(\.1)), "拖出原件没有注册文件 URL")
+        let point = other.convert(NSPoint(x: 22, y: 22), to: nil)
+        let stale = AttachmentDragProbe(board, location: point, source: sourceController, window: window)
+        let stable = other.string
+        sourceController.stop() // stale even though the AppKit board still resolves its real file URLs
+        report.staleDropRefused = !other.performDragOperation(stale) && other.string == stable && session.progress == nil
+        try checkpoint(report.staleDropRefused, "失效的本地拖拽被重新解释成文件导入")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(report).write(to: root.appending(path: "v41-native.json"), options: .atomic)
         return report
     }
+}
+
+/// NSDraggingInfo boundary for offscreen tests only; production uses NSDraggingSession.
+final class AttachmentDragProbe: NSObject, NSDraggingInfo {
+    let draggingPasteboard: NSPasteboard
+    let draggingLocation: NSPoint
+    let draggingDestinationWindow: NSWindow?
+    let draggingSource: Any?
+    @MainActor init(_ board: NSPasteboard, location: NSPoint, source: AnyObject, window: NSWindow?) {
+        draggingPasteboard = board; draggingLocation = location; draggingSource = source; draggingDestinationWindow = window
+    }
+    var draggingSourceOperationMask: NSDragOperation { .every }
+    var draggedImageLocation: NSPoint { .zero }
+    var draggedImage: NSImage? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass],
+                                searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func resetSpringLoading() {}
 }

@@ -88,7 +88,7 @@ struct AttachmentPreviewRequest: Identifiable {
     }
 
     func changed(_ source: String) {
-        guard available, current, provider.hasOverrides else { return }
+        guard available, current, provider.hasPresentationHistory else { return }
         pendingReconcile?.cancel()
         pendingReconcile = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(140))
@@ -109,8 +109,10 @@ struct AttachmentPreviewRequest: Identifiable {
         refreshViewport()
     }
 
-    func action(_ title: String, _ icon: String? = nil, active: Bool = false, _ body: @escaping (AttachmentInteraction) -> Void) -> MarkdownObjectAction {
-        MarkdownObjectAction(title, icon: icon, active: active, perform: { [weak self] in
+    func action(_ title: String, _ icon: String? = nil, active: Bool = false, enabled: Bool = true,
+                _ body: @escaping (AttachmentInteraction) -> Void) -> MarkdownObjectAction {
+        guard enabled else { return .init(title, icon: icon, active: active) }
+        return MarkdownObjectAction(title, icon: icon, active: active, perform: { [weak self] in
             guard let self, current else { return }
             body(self)
         })
@@ -124,6 +126,7 @@ struct AttachmentPreviewRequest: Identifiable {
         host.blockToolbar = { [weak self] block, view in self?.blockToolbar(block, in: view) ?? [] }
         host.resize = { [weak self] link, width, finished, view in self?.resize(link, width: width, ended: finished, in: view) }
         host.drag = { [weak self] links, event, view in self?.beginDrag(links, event: event, view: view) ?? false }
+        host.canGroup = { first, next in first.isVaultAttachment && next.isVaultAttachment || first == next }
         return host
     }
 
@@ -143,13 +146,15 @@ struct AttachmentPreviewRequest: Identifiable {
             }
             return result
         }
+        let available = links.allSatisfy { provider.originalAvailable($0) }
+        let preview = previewAction(for: link)
         var result = [
-            action("快速预览", "eye") { $0.showPreview(links, start: 0, in: view) },
-            action(link.image ? "打开原图" : "打开原件", "arrow.up.right.square") { $0.session?.openMarkdown(link.reference, selection: $0.selection) },
-            action(links.allSatisfy(\.image) ? "复制图片" : "复制所选附件", "doc.on.doc") { $0.copy(links, in: view, board: .general) },
+            action(preview.title, preview.icon) { $0.showPreview(links, start: 0, in: view) },
+            action(link.image ? "打开原图" : "打开原件", "arrow.up.right.square", enabled: available) { $0.session?.openMarkdown(link.reference, selection: $0.selection) },
+            action(links.allSatisfy(\.image) ? "复制图片" : "复制所选附件", "doc.on.doc", enabled: available) { $0.copy(links, in: view, board: .general) },
         ]
         if edit {
-            result.append(action("剪切引用", "scissors") { $0.copy(links, in: view, board: .general, cut: true) })
+            result.append(action("剪切引用", "scissors", enabled: available) { $0.copy(links, in: view, board: .general, cut: true) })
         }
         result.append(.init(""))
         if links.count == 1 {
@@ -167,10 +172,10 @@ struct AttachmentPreviewRequest: Identifiable {
         }
         result += [.init(""),
                    action("复制 Markdown 引用", "chevron.left.forwardslash.chevron.right") { $0.copyMarkdown(links, in: view) },
-                   action("复制原始文件", "doc") { $0.copy(links, in: view, board: .general, images: false) },
-                   action("复制文件路径") { $0.path(links, in: view) },
-                   action("在 Finder 中显示", "folder") { $0.session?.revealMarkdown(link.reference, selection: $0.selection) },
-                   action("另存为…", "square.and.arrow.down") { $0.export(link) }]
+                   action("复制原始文件", "doc", enabled: available) { $0.copy(links, in: view, board: .general, images: false) },
+                   action("复制文件路径", enabled: available) { $0.path(links, in: view) },
+                   action("在 Finder 中显示", "folder", enabled: available) { $0.session?.revealMarkdown(link.reference, selection: $0.selection) },
+                   action("另存为…", "square.and.arrow.down", enabled: available) { $0.export(link) }]
         if edit { result += [.init(""), action("移除当前引用", "trash") { $0.remove(links, from: view, actionName: "移除附件引用") }] }
         return result
     }
@@ -183,19 +188,36 @@ struct AttachmentPreviewRequest: Identifiable {
                     .init("更多操作", icon: "ellipsis", children: menu([ref], in: view))]
         }
         let size = ref.image ? presets(ref, in: view, modes: [.large, .medium, .small, .title]) : []
+        let available = provider.originalAvailable(ref)
+        let preview = previewAction(for: ref)
         return size + [
-            action("快速预览 · 空格", "eye") { $0.showPreview([ref], start: 0, in: view) },
-            action(ref.image ? "复制原图 · ⌘C" : "复制文件 · ⌘C", "doc.on.doc") { $0.copy([ref], in: view, board: .general) },
-            action("打开原件", "arrow.up.right.square") { $0.session?.openMarkdown(ref.reference, selection: $0.selection) },
+            action(preview.title + " · 空格", preview.icon) { $0.showPreview([ref], start: 0, in: view) },
+            action(ref.image ? "复制原图 · ⌘C" : "复制文件 · ⌘C", "doc.on.doc", enabled: available) { $0.copy([ref], in: view, board: .general) },
+            action("打开原件", "arrow.up.right.square", enabled: available) { $0.session?.openMarkdown(ref.reference, selection: $0.selection) },
             .init("更多操作", icon: "ellipsis", children: menu([ref], in: view))
         ]
     }
 
-    private func fileModes(_ link: MarkdownLinkEvent) -> [AttachmentDisplayMode] {
+    private func fileKind(_ link: MarkdownLinkEvent) -> AttachmentPreviewKind {
         let components = link.href.split(separator: "/")
         let group = components.dropLast().last.flatMap { VaultAttachmentGroup(rawValue: String($0)) } ?? .others
-        let kind = AttachmentPreviewKind(filename: components.last.map(String.init) ?? "", group: group)
-        return [.pdf, .office, .table, .video].contains(kind) ? [.title, .card, .preview] : [.title, .card]
+        return AttachmentPreviewKind(filename: components.last.map { String($0).removingPercentEncoding ?? String($0) } ?? "", group: group)
+    }
+
+    private func fileModes(_ link: MarkdownLinkEvent) -> [AttachmentDisplayMode] {
+        [.pdf, .office, .table, .video].contains(fileKind(link)) ? [.title, .card, .preview] : [.title, .card]
+    }
+
+    private func previewAction(for link: MarkdownLinkEvent) -> (title: String, icon: String) {
+        if link.image { return ("放大预览", "eye") }
+        switch fileKind(link) {
+        case .pdf: return ("浏览 PDF", "doc.richtext")
+        case .table: return ("预览表格", "tablecells")
+        case .text: return ("预览代码或文本", "chevron.left.forwardslash.chevron.right")
+        case .audio: return ("音频播放器", "waveform")
+        case .video: return ("视频播放器", "play.rectangle")
+        default: return ("快速预览", "eye")
+        }
     }
 
     private func presets(_ link: MarkdownLinkEvent, in view: NSTextView, modes: [AttachmentDisplayMode]) -> [MarkdownObjectAction] {
@@ -228,6 +250,11 @@ struct AttachmentPreviewRequest: Identifiable {
               board: NSPasteboard, images: Bool = true, cut: Bool = false) {
         guard current, !links.isEmpty else { return }
         let incoming = links.map(\.reference)
+        let spellings = view.flatMap { editor -> [String]? in
+            let ns = editor.string as NSString
+            guard links.allSatisfy({ valid($0, in: ns) }) else { return nil }
+            return links.map { ns.substring(with: $0.range) }
+        }
         let vault = self.vault, demand = self.demand
         let captured = view?.string
         let boardRevision = board.changeCount
@@ -240,9 +267,13 @@ struct AttachmentPreviewRequest: Identifiable {
             do {
                 let payload = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
-                guard current, board.changeCount == boardRevision,
-                      !cut || (view?.string.utf8.elementsEqual(captured?.utf8 ?? "".utf8) == true && canModify) else { return }
-                let ticket = AttachmentClipboard.Ticket(vault: vault, demand: demand, references: incoming)
+                guard current else { return }
+                guard board.changeCount == boardRevision,
+                      !cut || (view?.string.utf8.elementsEqual(captured?.utf8 ?? "".utf8) == true && canModify) else {
+                    if cut { session?.error = "剪贴板或正文已变化，未剪切引用。" }
+                    return
+                }
+                let ticket = AttachmentClipboard.Ticket(vault: vault, demand: demand, references: incoming, spellings: spellings)
                 guard AttachmentClipboard.publish(payload, ticket: ticket, to: board) else { throw VaultError.invalid("无法写入剪贴板；引用已保留。") }
                 if cut, let view { remove(links, from: view, actionName: "剪切附件引用") }
             } catch is CancellationError { }
@@ -337,7 +368,7 @@ struct AttachmentPreviewRequest: Identifiable {
         let vault = self.vault, demand = self.demand
         pendingIO?.cancel()
         pendingIO = Task { [weak self] in
-            let work = Task.detached { try vault.exportAttachment(link.reference, demand: demand, to: target) }
+            let work = Task.detached { _ = try vault.exportAttachment(link.reference, demand: demand, to: target) }
             do { try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() } }
             catch is CancellationError {}
             catch { if self?.current == true { self?.session?.error = error.localizedDescription } }
@@ -441,7 +472,8 @@ extension AttachmentInteraction {
                 guard let self, let editor, current, !Task.isCancelled, canModify,
                       editor.string.utf8.elementsEqual(expected.utf8) else { return }
                 if sameProject {
-                    _ = insertReferences(infos.map(\.attachment.markdown), at: range.location + range.length, in: editor, action: "粘贴附件引用")
+                    let entries = ticket.spellings ?? infos.map(\.attachment.markdown)
+                    _ = insertReferences(entries, at: range.location + range.length, in: editor, action: "粘贴附件引用")
                 } else {
                     session?.startPaste(infos.map { .file($0.url) }, at: range, into: part, selection: selection)
                 }
@@ -464,24 +496,37 @@ extension AttachmentInteraction {
             replacement: separated(entries, at: index, of: ns), action: action)
     }
 
-    func beginDrag(_ values: [MarkdownLinkEvent], event: NSEvent, view: NSTextView) -> Bool {
-        guard current, !values.isEmpty, values.allSatisfy(\.isVaultAttachment) else { return false }
+    /// Identical payload for the system drag session and its headless regression.
+    func stageDrag(_ values: [MarkdownLinkEvent], view: NSTextView) throws -> [(MarkdownLinkEvent, NSPasteboardItem)] {
+        let source = view.string
+        guard current, !values.isEmpty, values.allSatisfy({ $0.isVaultAttachment && valid($0, in: source as NSString) }) else {
+            throw VaultError.invalid("没有可拖拽的本地附件。")
+        }
         let links = values.sorted { $0.range.location < $1.range.location }
+        let files = try links.map { try vault.attachmentInfo($0.reference, demand: demand) }
+        let token = AttachmentClipboard.issue(.init(vault: vault, demand: demand, references: links.map(\.reference),
+            spellings: links.map { (source as NSString).substring(with: $0.range) }))
+        let items = files.enumerated().map { index, info in
+            let board = NSPasteboardItem()
+            board.setString(info.url.absoluteString, forType: .fileURL)
+            if index == 0 { board.setString(token.uuidString, forType: AttachmentClipboard.privateType) }
+            return (links[index], board)
+        }
+        dragging = (view, links, source)
+        return items
+    }
+
+    func beginDrag(_ values: [MarkdownLinkEvent], event: NSEvent, view: NSTextView) -> Bool {
         do {
-            let files = try links.map { try vault.attachmentInfo($0.reference, demand: demand) }
-            let token = AttachmentClipboard.issue(.init(vault: vault, demand: demand, references: links.map(\.reference)))
+            let data = try stageDrag(values, view: view)
             let point = view.convert(event.locationInWindow, from: nil)
-            let items = files.enumerated().map { index, info -> NSDraggingItem in
-                let board = NSPasteboardItem()
-                board.setString(info.url.absoluteString, forType: .fileURL)
-                if index == 0 { board.setString(token.uuidString, forType: AttachmentClipboard.privateType) }
-                let item = NSDraggingItem(pasteboardWriter: board)
-                let icon = NSImage(systemSymbolName: links[index].image ? "photo.on.rectangle" : "doc", accessibilityDescription: links[index].title)
+            let items = data.enumerated().map { index, pair -> NSDraggingItem in
+                let item = NSDraggingItem(pasteboardWriter: pair.1)
+                let icon = NSImage(systemSymbolName: pair.0.image ? "photo.on.rectangle" : "doc", accessibilityDescription: pair.0.title)
                 item.setDraggingFrame(NSRect(x: point.x - 14 - CGFloat(index) * 3, y: point.y - 14 - CGFloat(index) * 3,
                                             width: 31, height: 31), contents: icon)
                 return item
             }
-            dragging = (view, links, view.string)
             view.beginDraggingSession(with: items, event: event, source: self)
             return true
         } catch {
@@ -498,22 +543,32 @@ extension AttachmentInteraction {
         dragging = nil // external copies never remove a source reference
     }
 
-    func drop(_ sender: NSDraggingInfo, at range: NSRange) -> Bool {
-        guard canModify, let editor, let source = sender.draggingSource as? AttachmentInteraction,
-              let transfer = source.dragging, source.current,
-              transfer.editor.string.utf8.elementsEqual(transfer.source.utf8) else {
-            return pasteTicket(from: sender.draggingPasteboard, at: range)
+    func drop(_ sender: NSDraggingInfo, at range: NSRange, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) -> MarkdownObjectDrop {
+        guard let source = sender.draggingSource as? AttachmentInteraction else {
+            return pasteTicket(from: sender.draggingPasteboard, at: range) ? .accepted : .unhandled
+        }
+        guard canModify, session?.progress == nil, let editor, let transfer = source.dragging, source.current,
+              transfer.editor.string.utf8.elementsEqual(transfer.source.utf8),
+              range.location >= 0, range.location <= editor.string.utf16.count else {
+            session?.error = "拖拽期间对应编辑器已更改或关闭，未移动附件。"
+            return .rejected
         }
         guard source.vault.root == vault.root, source.demand.project == demand.project else {
-            return pasteTicket(from: sender.draggingPasteboard, at: range)
+            return pasteTicket(from: sender.draggingPasteboard, at: range) ? .accepted : .rejected
         }
+        return completeDrop(transfer, from: source, into: editor, at: range, modifiers: modifiers) ? .accepted : .rejected
+    }
+
+    private func completeDrop(_ transfer: (editor: NSTextView, links: [MarkdownLinkEvent], source: String),
+                              from source: AttachmentInteraction, into editor: NSTextView, at range: NSRange,
+                              modifiers: NSEvent.ModifierFlags) -> Bool {
         let original = transfer.source as NSString
         let refs = transfer.links
         guard refs.allSatisfy({ source.valid($0, in: original) }) else { return false }
         let entries = refs.map { original.substring(with: $0.range) }
-        let option = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        let option = modifiers.contains(.option)
         if editor !== transfer.editor {
-            if !option, NSApp.currentEvent?.modifierFlags.contains(.shift) == true, source.canModify {
+            if !option, modifiers.contains(.shift), source.canModify {
                 guard let first = refs.first, let last = refs.last, range.location <= editor.string.utf16.count else { return false }
                 let scope = NSUnionRange(first.range, last.range)
                 let remaining = NSMutableString(string: original.substring(with: scope))
@@ -521,10 +576,37 @@ extension AttachmentInteraction {
                     remaining.deleteCharacters(in: NSRange(location: item.range.location - scope.location, length: item.range.length))
                 }
                 let origin = MarkdownTextMutation(range: scope, replacement: remaining as String)
-                let receiver = MarkdownTextMutation(range: range, replacement: separated(entries, at: range.location, of: editor.string as NSString))
+                let insertion = separated(entries, at: range.location, of: editor.string as NSString)
+                let receiver = MarkdownTextMutation(range: range, replacement: insertion)
+                var destination = range.location + (insertion.hasPrefix("\n") ? 1 : 0)
+                var moved: [(PresentationCatalog.Entry, Int)] = []
+                if source.provider.hasPresentationHistory {
+                    source.provider.reconcile(transfer.source)
+                    let catalog = source.provider.catalog
+                    for (link, spelling) in zip(refs, entries) {
+                        if let old = catalog.entries.first(where: { $0.range == link.range && $0.target == link.href }) {
+                            moved.append((old, destination))
+                        }
+                        destination += spelling.utf16.count + 1
+                    }
+                }
                 return MarkdownEditorAccess.replaceObjectPair(left: editor, right: transfer.editor,
                     leftMutation: receiver, rightMutation: origin, canApply: { [weak self, weak source] in
                         self?.current == true && source?.current == true
+                    }, applied: { [weak self, weak source, weak editor, weak originView = transfer.editor] forward in
+                        guard let self, let source, let editor, let originView, !moved.isEmpty else { return }
+                        let ids = Set(moved.map { $0.0.id })
+                        if forward {
+                            source.provider.reconcile(originView.string)
+                            source.provider.discard(ids)
+                            self.provider.move(moved, in: editor.string)
+                        } else {
+                            self.provider.reconcile(editor.string)
+                            self.provider.discard(ids)
+                            source.provider.move(moved.map { ($0.0, $0.0.range.location) }, in: originView.string)
+                        }
+                        self.persistOverrides(); source.persistOverrides()
+                        self.refreshViewport(); source.refreshViewport()
                     }, blocked: { [weak self] in
                         self?.session?.error = "其中一栏已更改或关闭，未跨栏覆盖正文。"
                     })

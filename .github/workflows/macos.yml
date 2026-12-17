@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments]
+    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion]
   pull_request:
   workflow_dispatch:
 
@@ -72,7 +72,7 @@ jobs:
           import json, sys
           case = json.load(open(sys.argv[1]))
           assert case["selectionCount"] == 2 and case["fullPixels"] == [1200, 680], case
-          assert all(case[k] for k in ("originalBytes", "oneOriginal", "readingMIMEClipboard", "persistedSize", "historyUnchanged", "pairedUndo")), case
+          assert all(case[k] for k in ("originalBytes", "oneOriginal", "readingMIMEClipboard", "persistedSize", "historyUnchanged", "pairedUndo", "rangesSkipWebLinks", "multiClipboard", "staleDropRefused")), case
           PY
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'

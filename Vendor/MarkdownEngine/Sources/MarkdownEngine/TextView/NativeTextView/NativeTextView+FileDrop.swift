@@ -106,7 +106,13 @@ extension NativeTextView {
         stopTrackingDrag()
         if configuration.interactiveObjects, isEditable, !hasMarkedText(), let handler = standardHost?.dropObject {
             let target = fileDropTarget(at: convert(sender.draggingLocation, from: nil)).index
-            if target >= 0, target <= (textStorage?.length ?? 0), handler(sender, NSRange(location: target, length: 0)) { return true }
+            if target >= 0, target <= (textStorage?.length ?? 0) {
+                switch handler(sender, NSRange(location: target, length: 0)) {
+                case .accepted: return true
+                case .rejected: return false
+                case .unhandled: break
+                }
+            }
         }
         if configuration.standardMarkdownOnly, let drop = standardHost?.drop,
            let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
@@ -116,6 +122,13 @@ extension NativeTextView {
             let current = selectedRange()
             let location = preferred >= 0 && preferred <= (textStorage?.length ?? 0) ? preferred : NSMaxRange(current)
             return drop(urls, NSRange(location: location, length: 0))
+        }
+        if configuration.standardMarkdownOnly, let board = standardHost?.dropImage,
+           sender.draggingPasteboard.availableType(from: [.png, .tiff]) != nil {
+            guard isEditable, !hasMarkedText() else { return false }
+            let location = fileDropTarget(at: convert(sender.draggingLocation, from: nil)).index
+            if location >= 0, location <= (textStorage?.length ?? 0),
+               board(sender.draggingPasteboard, NSRange(location: location, length: 0)) { return true }
         }
         guard let drop = fileDropAction(for: sender) else { return super.performDragOperation(sender) }
         super.draggingExited(sender)
@@ -165,6 +178,12 @@ extension NativeTextView {
     func fileDropTarget(at viewPoint: NSPoint) -> (index: Int, edge: CGRect?) {
         let index = characterIndexForInsertion(at: viewPoint)
         let ns = string as NSString
+        // Inserting into the hidden characters of a link/card would destroy its
+        // reference. Snap to the same painted object geometry used by clicks.
+        if let object = standardObject(at: viewPoint), let box = referenceBox(object) {
+            let after = box.height > baseFont.pointSize * 2 ? viewPoint.y >= box.midY : viewPoint.x >= box.midX
+            return (after ? NSMaxRange(object.range) : object.range.location, nil)
+        }
         guard ns.length > 0, let ts = textStorage,
               let block = drawnBlock(around: index, in: ts),
               let top = caretRect(at: block.location),

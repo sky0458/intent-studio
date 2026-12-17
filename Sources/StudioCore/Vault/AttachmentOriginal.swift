@@ -10,7 +10,7 @@ public enum AttachmentPreviewKind: String, Sendable {
         let ext = (filename as NSString).pathExtension.lowercased()
         switch ext {
         case "pdf": self = .pdf
-        case "csv", "tsv", "xls", "xlsx", "numbers", "ods": self = .table
+        case "csv", "tsv", "xls", "xlsx", "xlsm", "xlsb", "numbers", "ods": self = .table
         case "doc", "docx", "rtf", "odt", "pages", "ppt", "pptx", "key", "odp": self = .office
         case "java", "rs", "swift", "py", "js", "ts", "sql", "json", "xml", "yaml", "yml", "md", "txt", "sh", "log", "toml",
              "go", "kt", "c", "h", "cpp", "cs", "css", "ini", "html", "rb", "properties": self = .text
@@ -26,10 +26,22 @@ public enum AttachmentPreviewKind: String, Sendable {
     }
 }
 
+/// Identity of the actual verified file descriptor, not the temporary preview URL.
+public struct AttachmentContentID: Hashable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+}
+
 public struct AttachmentInfo: Sendable {
     public let attachment: VaultAttachment
     public let kind: AttachmentPreviewKind
     public let bytes: Int64
+    public let contentID: AttachmentContentID
     public let url: URL
 }
 
@@ -50,7 +62,10 @@ extension VaultStore {
         guard fstat(opened.file.fileDescriptor, &details) == 0, details.st_size >= 0 else { throw VaultError.missing }
         let url = path.reduce(root.appending(path: demand.project, directoryHint: .isDirectory)) { $0.appending(path: $1) }
         let info = AttachmentInfo(attachment: opened.asset, kind: AttachmentPreviewKind(filename: opened.asset.filename,
-                                    group: opened.asset.group), bytes: details.st_size, url: url)
+                                    group: opened.asset.group), bytes: details.st_size, contentID: .init(
+                                        device: details.st_dev, inode: details.st_ino, size: details.st_size,
+                                        modifiedSeconds: details.st_mtimespec.tv_sec, modifiedNanoseconds: details.st_mtimespec.tv_nsec,
+                                        changedSeconds: details.st_ctimespec.tv_sec, changedNanoseconds: details.st_ctimespec.tv_nsec), url: url)
         return try receive(opened.file, info)
     }
 
@@ -87,19 +102,35 @@ extension VaultStore {
     }
 
     /// Save As always streams from a freshly verified descriptor and never replaces a destination.
-    public func exportAttachment(_ reference: MarkdownReference, demand: VaultDemand, to destination: URL) throws {
+    @discardableResult
+    public func exportAttachment(_ reference: MarkdownReference, demand: VaultDemand, to destination: URL,
+                                 limit: Int64? = nil, expecting identity: AttachmentContentID? = nil) throws -> AttachmentContentID {
         guard destination.isFileURL else { throw VaultError.invalidRelativePath }
-        try withOriginal(reference, demand: demand) { source, _ in
+        return try withOriginal(reference, demand: demand) { source, info in
+            if let identity, info.contentID != identity { throw VaultError.invalid("预览时原件已更改，请重新打开。") }
+            if let limit, info.bytes > limit { throw VaultError.tooLarge }
             let directory = try VaultDirectory(root: destination.deletingLastPathComponent().resolvingSymlinksInPath())
             let name = try VaultPaths.name(destination.lastPathComponent)
             let draft = try directory.stagedFile { out in
+                var copied: Int64 = 0
                 while let chunk = try source.read(upToCount: 1_048_576), !chunk.isEmpty {
                     try Task.checkCancellation()
+                    copied += Int64(chunk.count)
+                    if let limit, copied > limit { throw VaultError.tooLarge }
                     try out.write(contentsOf: chunk)
+                }
+                if let identity {
+                    var final = stat()
+                    guard fstat(source.fileDescriptor, &final) == 0, final.st_size == copied, copied == identity.size,
+                          final.st_mtimespec.tv_sec == identity.modifiedSeconds, final.st_mtimespec.tv_nsec == identity.modifiedNanoseconds,
+                          final.st_ctimespec.tv_sec == identity.changedSeconds, final.st_ctimespec.tv_nsec == identity.changedNanoseconds else {
+                        throw VaultError.invalid("预览时原件正在更改，请重新打开。")
+                    }
                 }
             }
             defer { directory.unlink(draft) }
             try directory.publish(draft, as: name)
+            return info.contentID
         }
     }
 

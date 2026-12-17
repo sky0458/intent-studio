@@ -380,6 +380,7 @@ extension MarkdownStyler {
         alignment: NSTextAlignment,
         mode: RenderedStandaloneBlockMode,
         restyleOnWidthChange: Bool = false,
+        extraAttributes: [NSAttributedString.Key: Any] = [:],
         ctx: StylingContext,
         attrs: inout [StyledRange]
     ) -> Bool {
@@ -390,9 +391,8 @@ extension MarkdownStyler {
         let baseLineHeight = layoutBridgeDefaultLineHeight(for: ctx.baseFont, using: ctx.layoutBridge)
         para.paragraphSpacingBefore = max(para.paragraphSpacingBefore, paragraphSpacingBefore)
         para.alignment = alignment
-        let widthChangeAnchorAttrs: [NSAttributedString.Key: Any] = restyleOnWidthChange
-            ? [.scrollableBlockFullRange: NSValue(range: paraRange)]
-            : [:]
+        var widthChangeAnchorAttrs = extraAttributes
+        if restyleOnWidthChange { widthChangeAnchorAttrs[.scrollableBlockFullRange] = NSValue(range: paraRange) }
 
         switch mode {
         case .collapsedSource(let markerTexts):

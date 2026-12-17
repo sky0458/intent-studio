@@ -57,7 +57,7 @@ final class NativeTextView: NSTextView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let from = objects.press else { super.mouseDragged(with: event); return }
+        guard let from = objects.press?.point else { super.mouseDragged(with: event); return }
         let point = event.locationInWindow
         if hypot(point.x - from.x, point.y - from.y) > 4 {
             objects.press = nil
@@ -66,7 +66,11 @@ final class NativeTextView: NSTextView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if objects.press != nil { objects.press = nil; return }
+        if let press = objects.press {
+            objects.press = nil
+            if let one = press.collapseTo { setObjectSelection([one]) }
+            return
+        }
         super.mouseUp(with: event)
     }
 

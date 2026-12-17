@@ -31,8 +31,8 @@ extension MarkdownStyler {
     /// font, colors, and appearance — so identical keys can reuse the NSImage
     /// instead of re-rendering every inactive table on every keystroke.
     // NSCache owns synchronization and stored images are immutable.
-    nonisolated(unsafe) private static let tableImageCache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
+    nonisolated(unsafe) private static let tableImageCache: NSCache<NSString, MarkdownTableRaster> = {
+        let cache = NSCache<NSString, MarkdownTableRaster>()
         // Should exceed a document's unique-table count or a full restyle (load /
         // theme / font change) re-renders every table (same thrash class as the
         // metadata cap).
@@ -154,7 +154,7 @@ extension MarkdownStyler {
         ctx: StylingContext,
         appearance: NSAppearance,
         availableWidth: CGFloat
-    ) -> (image: NSImage, rendered: Bool) {
+    ) -> (image: NSImage, rendered: Bool, cells: MarkdownTableGeometry) {
         // Rendering consumes the exact point width. Key it losslessly as well:
         // fractional SwiftUI/split-view widths can differ by more than 0.5 pt
         // while rounding to the same integer, which would otherwise reuse a
@@ -166,9 +166,9 @@ extension MarkdownStyler {
         let extensionKey = ctx.configuration.extensionRegistry.fingerprint
         let key = (themeKeyPrefix(ctx: ctx, appearance: appearance) + "|x\(extensionKey)|w\(widthKey)|" + source) as NSString
         if let cached = tableImageCache.object(forKey: key) {
-            return (cached, false)
+            return (cached.image, false, cached.cells)
         }
-        let image = renderTable(
+        let raster = renderTable(
             parsed,
             baseFont: ctx.baseFont,
             theme: ctx.configuration.theme,
@@ -178,8 +178,8 @@ extension MarkdownStyler {
             availableWidth: availableWidth,
             extensions: ctx.configuration.extensions
         )
-        tableImageCache.setObject(image, forKey: key, cost: tableImageCost(image.size))
-        return (image, true)
+        tableImageCache.setObject(raster, forKey: key, cost: tableImageCost(raster.image.size))
+        return (raster.image, true, raster.cells)
     }
 
     static func styleTables(_ ctx: StylingContext) -> [StyledRange] {
@@ -257,7 +257,7 @@ extension MarkdownStyler {
             // only exceeds it when the per-column floors genuinely don't fit,
             // in which case the scrollable overlay below takes over.
             let containerWidth = effectiveContainerWidth(for: ctx)
-            let (image, rendered) = tableImage(
+            let (image, rendered, cells) = tableImage(
                 for: source,
                 parsed: parsed,
                 ctx: ctx,
@@ -296,6 +296,7 @@ extension MarkdownStyler {
                 alignment: .left,
                 mode: mode,
                 restyleOnWidthChange: true,
+                extraAttributes: [.markdownTableGeometry: cells],
                 ctx: ctx,
                 attrs: &attrs
             )
@@ -340,32 +341,53 @@ extension MarkdownStyler {
     /// inline parsing runs) — so a cell holding `` `a \\| b` `` is one cell, not
     /// two. Splitting on the raw character silently truncated such a row to the
     /// header's column count.
-    static func parseTableRow(_ line: String) -> [String] {
-        var s = Substring(line.trimmingCharacters(in: .whitespaces))
-        if s.hasPrefix("|") { s = s.dropFirst() }
-        if s.hasSuffix("|"), !s.dropLast().hasSuffix("\\") { s = s.dropLast() }
-
-        var cells: [String] = []
-        var current = ""
-        var escaped = false
-        for ch in s {
-            if escaped {
-                // Only the delimiter escape is resolved here; every other `\x`
-                // stays intact so inline parsing still owns its own escapes.
-                if ch == "|" { current.append("|") } else { current.append("\\"); current.append(ch) }
-                escaped = false
-            } else if ch == "\\" {
-                escaped = true
-            } else if ch == "|" {
-                cells.append(current.trimmingCharacters(in: .whitespaces))
-                current = ""
-            } else {
-                current.append(ch)
+    static func tableRowCells(_ ns: NSString, in range: NSRange) -> [NSRange] {
+        let space = CharacterSet.whitespacesAndNewlines
+        func whitespace(_ i: Int) -> Bool { UnicodeScalar(ns.character(at: i)).map(space.contains) ?? false }
+        func trimmed(_ start: Int, _ end: Int) -> NSRange {
+            var a = start, b = end
+            while a < b && whitespace(a) { a += 1 }
+            while b > a && whitespace(b - 1) { b -= 1 }
+            return NSRange(location: a, length: b - a)
+        }
+        let line = trimmed(range.location, NSMaxRange(range))
+        let end = NSMaxRange(line)
+        var first = line.location
+        if first < end, ns.character(at: first) == 0x7C { first += 1 }
+        var cells: [NSRange] = []
+        var start = first, escaped = false
+        for i in first..<end {
+            if escaped { escaped = false; continue }
+            switch ns.character(at: i) {
+            case 0x5C: escaped = true
+            case 0x7C:
+                cells.append(trimmed(start, i))
+                if i == end - 1 { return cells }
+                start = i + 1
+            default: break
             }
         }
-        if escaped { current.append("\\") }
-        cells.append(current.trimmingCharacters(in: .whitespaces))
+        cells.append(trimmed(start, end))
         return cells
+    }
+
+    static func parseTableRow(_ line: String) -> [String] {
+        let ns = line as NSString
+        return tableRowCells(ns, in: NSRange(location: 0, length: ns.length)).map { range in
+            var result = "", escaped = false
+            for ch in ns.substring(with: range) {
+                if escaped {
+                    // Only the delimiter escape is resolved here; all other
+                    // escapes still belong to the inline grammar.
+                    if ch != "|" { result.append("\\") }
+                    result.append(ch)
+                    escaped = false
+                } else if ch == "\\" { escaped = true }
+                else { result.append(ch) }
+            }
+            if escaped { result.append("\\") }
+            return result
+        }
     }
 
     private static func parseTableAlignments(_ line: String) -> [TableAlignment] {
@@ -530,7 +552,7 @@ extension MarkdownStyler {
         appearance: NSAppearance,
         availableWidth: CGFloat,
         extensions: [any MarkdownExtension] = []
-    ) -> NSImage {
+    ) -> MarkdownTableRaster {
         let columnCount = table.alignments.count
         let cellHPadding: CGFloat = 12
         let cellVPadding: CGFloat = 6
@@ -686,7 +708,7 @@ extension MarkdownStyler {
         let headerFill = mutedColor(alpha: 0.08)
 
         // Flipped image so AppKit handles the y-flip; a manual transform mirror would flip glyphs too.
-        return NSImage(size: size, flipped: true) { _ in
+        let image = NSImage(size: size, flipped: true) { _ in
             // Header row fill
             headerFill.setFill()
             NSBezierPath(rect: NSRect(
@@ -761,6 +783,7 @@ extension MarkdownStyler {
             }
             return true
         }
+        return MarkdownTableRaster(image: image, cells: .init(columns: columnLeft, rows: rowTop))
     }
 
     // MARK: - Scrollable table helpers
@@ -808,4 +831,35 @@ extension MarkdownStyler {
         hasher.combine(occurrenceIndex)
         return hasher.finalize()
     }
+}
+
+/// Hit-test the same top-down edges used to paint the cached image. Do not
+/// estimate column widths from source glyphs or keep a parallel layout.
+struct MarkdownTableGeometry: Sendable {
+    let columns: [CGFloat]
+    let rows: [CGFloat]
+
+    func cell(at point: NSPoint) -> (row: Int, column: Int)? {
+        func index(_ value: CGFloat, _ edges: [CGFloat]) -> Int? {
+            guard let first = edges.first, let last = edges.last, value >= first, value < last else { return nil }
+            var low = 0, high = edges.count - 1
+            while low + 1 < high {
+                let middle = (low + high) / 2
+                if edges[middle] <= value { low = middle } else { high = middle }
+            }
+            return low
+        }
+        guard let r = index(point.y, rows), let c = index(point.x, columns) else { return nil }
+        return (r, c)
+    }
+}
+
+private final class MarkdownTableRaster {
+    let image: NSImage
+    let cells: MarkdownTableGeometry
+    init(image: NSImage, cells: MarkdownTableGeometry) { self.image = image; self.cells = cells }
+}
+
+extension NSAttributedString.Key {
+    static let markdownTableGeometry = NSAttributedString.Key("MarkdownEngine.TableGeometry")
 }

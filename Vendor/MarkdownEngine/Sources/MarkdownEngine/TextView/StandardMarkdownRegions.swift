@@ -198,36 +198,40 @@ public struct MarkdownTableEdit: Sendable {
     }
 }
 
+public struct MarkdownTableCell: Sendable {
+    public let range: NSRange
+    public let row: Int
+    public let column: Int
+}
+
 extension MarkdownEditorAccess {
-    nonisolated public static func tableCellPositions(in source: String, table: MarkdownRegion) -> [(offset: Int, row: Int, column: Int)] {
+    nonisolated public static func tableCells(in source: String, table: MarkdownRegion) -> [MarkdownTableCell] {
         guard table.kind == .table else { return [] }
         let ns = source as NSString
         guard NSMaxRange(table.range) <= ns.length else { return [] }
-        var cells: [(Int, Int, Int)] = []
+        var cells: [MarkdownTableCell] = []
         var offset = table.range.location, row = 0
         while offset < NSMaxRange(table.range) {
             let line = ns.lineRange(for: NSRange(location: offset, length: 0))
             defer { row += 1; offset = NSMaxRange(line) }
-            if row == 1 { continue } // alignment literal is not a data row
-            var column = 0, point = line.location
-            var escaped = false
-            func flush(until end: Int) {
-                guard point < end else { return }
-                var lo = point
-                while lo < end && (ns.character(at: lo) == 32 || ns.character(at: lo) == 9) { lo += 1 }
-                cells.append((lo, row == 0 ? 0 : row - 1, column)); column += 1
+            if row == 1 { continue } // the delimiter row is not data
+            cells += MarkdownStyler.tableRowCells(ns, in: NSIntersectionRange(line, table.range)).enumerated().map {
+                MarkdownTableCell(range: $0.element, row: row == 0 ? 0 : row - 1, column: $0.offset)
             }
-            while point < NSMaxRange(line) && ns.character(at: point) == 32 { point += 1 }
-            if point < NSMaxRange(line), ns.character(at: point) == 124 { point += 1 }
-            for i in point..<NSMaxRange(line) {
-                let ch = ns.character(at: i)
-                if escaped { escaped = false; continue }
-                if ch == 92 { escaped = true; continue }
-                if ch == 124 { flush(until: i); point = i + 1 }
-                if ch == 13 || ch == 10 { flush(until: i); point = NSMaxRange(line); break }
-            }
-            if point < NSMaxRange(line), ns.character(at: NSMaxRange(line)-1) != 124 { flush(until: NSMaxRange(line)) }
         }
         return cells
+    }
+
+    nonisolated public static func tableCellPositions(in source: String, table: MarkdownRegion) -> [(offset: Int, row: Int, column: Int)] {
+        tableCells(in: source, table: table).map { ($0.range.location, $0.row, $0.column) }
+    }
+
+    nonisolated public static func tableSelectedCells(in source: String, table: MarkdownRegion,
+                                                        selection: NSRange) -> [MarkdownTableCell] {
+        guard selection.length > 0 else { return [] }
+        return tableCells(in: source, table: table).filter {
+            $0.range.length == 0 ? NSLocationInRange($0.range.location, selection)
+                : NSIntersectionRange($0.range, selection).length > 0
+        }
     }
 }

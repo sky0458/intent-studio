@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
         let vault: VaultStore
         let demand: VaultDemand
         let references: [MarkdownReference]
+        var spellings: [String]? = nil
     }
 
     struct Payload: Sendable {

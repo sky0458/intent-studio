@@ -8,7 +8,8 @@ let package = Package(
     targets: [
         .target(name: "MarkdownEngine", path: "Vendor/MarkdownEngine/Sources/MarkdownEngine"),
         .target(name: "StudioCore"),
-        .target(name: "StudioUI", dependencies: ["StudioCore", "MarkdownEngine"]),
+        .systemLibrary(name: "CZlib"),
+        .target(name: "StudioUI", dependencies: ["StudioCore", "MarkdownEngine", "CZlib"]),
         .executableTarget(name: "IntentStudio", dependencies: ["StudioUI"]),
         .testTarget(name: "MarkdownEngineTests", dependencies: ["MarkdownEngine"], path: "Vendor/MarkdownEngine/Tests/MarkdownEngineTests"),
         .testTarget(name: "StudioCoreTests", dependencies: ["StudioCore", "MarkdownEngine"]),
