@@ -100,6 +100,12 @@ import SwiftUI
         return (fromTop, fromBottom)
     }
 
+    func contains(_ point: NSPoint, in window: NSWindow, marker id: String) -> Bool {
+        guard let view = markers[id]?.view, view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
+        let clipped = view.visibleRect.intersection(view.bounds)
+        return !clipped.isEmpty && view.convert(clipped, to: nil).contains(point)
+    }
+
     func measuredInset(_ id: String) -> Double? {
         guard let clip = supported, let doc = clip.documentView,
               let mark = markers["demand:" + id]?.view, mark.isDescendant(of: doc) else { return nil }

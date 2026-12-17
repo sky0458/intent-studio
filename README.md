@@ -1,10 +1,10 @@
 # Intent Studio
 
-**Intent Studio V5.1 · 多项目工作台候选（0.5.1，Build 14）· macOS 14+**
+**Intent Studio V5.1 · 多项目工作台候选（0.5.2，Build 15）· macOS 14+**
 
-- **拖项目到分屏左边或右边**，各自按时间倒序向上找历史；最新在底部，首批五条。标题可拖动排屏，分隔线拖动宽度或双击均分，关闭分屏不删除项目。点工具栏侧栏图标彻底隐藏或恢复项目导航；⌘⌥0 也可切换，⌘⇧P 查找项目。
+- **拖项目到分屏左边或右边的高亮落区**，各自按时间倒序向上找历史；最新在底部，首批五条。标题可拖动排屏，分隔线拖动宽度或双击均分，关闭分屏不删除项目；窄窗打开第二屏时会自动露出新分屏。点工具栏侧栏图标彻底隐藏或恢复项目导航；⌘⌥0 也可切换，⌘⇧P 查找项目。
 - **⌘N 或项目底部快速记录**。无需填写标题。正文、Prompt 或仅一份资料都可成稿；内容为空不创建文件。已有需求可右键补标题，原文件夹和 Markdown 保持不变。若在「全部项目」视图，入口明确显示写入哪个项目。
-- **同一节点切换上下、左右、标签**，并可拖动区块分隔线、临时最大化。当前需求的正文与 Prompt 使用原生 Markdown 编辑；非焦点节点默认只显示时间、内容及已设置的标题，版本等操作悬停再显示。
+- **同一节点切换上下、左右、标签**，并可拖动区块分隔线、临时最大化。当前需求的正文与 Prompt 使用原生 Markdown 编辑；非焦点节点默认只显示时间、内容及已设置的标题，版本等操作悬停再显示。点击节点外会先保存工作稿再收起编辑；两栏互切、打开资料窗不收起，组字未完成或保存冲突时保留编辑器与文字。
 - **⌘⇧L 独立资料库**。全局 / 当前项目 / 当前需求，默认五份；可搜索、继续翻页、导入文件/截图/文本（链接只存文字）或拖入需求的两个编辑区。默认仅在本应用内浮动，可关置顶或手动改为系统级置顶。
 - **⌘S 保存工作稿、⌘⇧S 保存 Prompt 版本**。历史分页、对比、复制、确认恢复和材料清单保留；历史永远只读。查看、复制和滚动不改排序。搜索默认先给近期结果，可继续读取完整正文及历史。
 - 原文件依然留在资源库。Markdown 保持开放格式，本机工作不接模型或联网后端。支持亮、暗、跟随系统。
@@ -15,15 +15,15 @@
 
 ~~~sh
 swift test -j 2
-INTENT_DIST_DIR="$PWD/dist/parallel-build-14" ./Scripts/package.sh
-codesign --verify --deep --strict "dist/parallel-build-14/Intent Studio.app"
+INTENT_DIST_DIR="$PWD/dist/interaction-build-15" ./Scripts/package.sh
+codesign --verify --deep --strict "dist/interaction-build-15/Intent Studio.app"
 ~~~
 
 手动测试可指定独立合成库，不切换默认库或覆盖现有 App：
 
 ~~~sh
 scratch="$(mktemp -d)"
-app="$PWD/dist/parallel-build-14/Intent Studio.app"
+app="$PWD/dist/interaction-build-15/Intent Studio.app"
 "$app/Contents/MacOS/IntentStudio" --vault-example "$scratch/演示库"
 open -n "$app" --args --vault "$scratch/演示库"
 ~~~
@@ -50,10 +50,11 @@ open -n "$app" --args --vault "$scratch/演示库"
 ## 验收和源码
 
 ~~~sh
-app="$PWD/dist/parallel-build-14/Intent Studio.app/Contents/MacOS/IntentStudio"
+app="$PWD/dist/interaction-build-15/Intent Studio.app/Contents/MacOS/IntentStudio"
 ./Scripts/smoke.sh "$app"
 "$app" --intent-stream-native-diagnostics "$(mktemp -d)/stream"
 "$app" --parallel-workspace-native-diagnostics "$(mktemp -d)/parallel" --scale
+"$app" --workspace-pointer-native-diagnostics "$(mktemp -d)/pointer"
 ~~~
 
 - [V5.1 多项目工作台与验收](Docs/V5.1-parallel-workspace.md)

@@ -7,8 +7,6 @@ struct StreamTimelinePane: View {
     let workspace: StreamWorkspace
     let openMaterials: () -> Void
     @State private var searchOpen = false
-    @State private var leftTarget = false
-    @State private var rightTarget = false
     @State private var rename: StreamTitleEdit?
 
     var body: some View {
@@ -18,8 +16,7 @@ struct StreamTimelinePane: View {
             feed
         }
         .background(StudioPalette.window)
-        .overlay(alignment: .leading) { dropEdge(after: false) }
-        .overlay(alignment: .trailing) { dropEdge(after: true) }
+        .overlay(StreamLaneDropTarget(interaction: workspace.pointer, destination: .pane(pane.id)))
         .accessibilityIdentifier("intent-stream-pane-" + (pane.project ?? "all"))
         .task(id: pane.query) { await pane.search() }
         .onChange(of: workspace.searchSerial) { _, _ in if workspace.activePane == pane.id { searchOpen = true } }
@@ -35,7 +32,7 @@ struct StreamTimelinePane: View {
                     }.font(.callout.weight(.semibold)).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                     .foregroundStyle(workspace.activePane == pane.id ? StudioPalette.accent : StudioPalette.primary)
-                    .onDrag { StreamLaneDrag.provider(.pane(pane.id)) }
+                    .background(StreamLaneDragSource(interaction: workspace.pointer, source: .pane(pane.id), label: pane.project ?? "全部项目"))
                     .help("拖动分屏标题可以排序")
                 Spacer(minLength: 2)
                 if pane.searching { ProgressView().controlSize(.mini).accessibilityLabel("正在查找需求") }
@@ -246,6 +243,7 @@ struct StreamTimelinePane: View {
                     .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(StudioPalette.edge).allowsHitTesting(false) }
             }
         }.padding(StudioMetrics.tight)
+            .background(StreamViewportMarker(viewport: pane.viewport, id: "quick:" + (pane.quick?.id.uuidString ?? "")))
             .background(StudioPalette.canvas, in: RoundedRectangle(cornerRadius: StudioMetrics.smallRadius))
             .overlay { RoundedRectangle(cornerRadius: StudioMetrics.smallRadius).strokeBorder(StudioPalette.accent.opacity(0.6)).allowsHitTesting(false) }
             .task(id: pane.quick?.revision) {
@@ -255,19 +253,7 @@ struct StreamTimelinePane: View {
             }
     }
 
-    private func dropEdge(after: Bool) -> some View {
-        let targeted = after ? $rightTarget : $leftTarget
-        return Rectangle().fill(targeted.wrappedValue ? StudioPalette.accent.opacity(0.34) : Color.clear)
-            .frame(width: 15).contentShape(Rectangle())
-            .onDrop(of: [StreamLaneDrag.type], isTargeted: targeted) { items in
-                StreamLaneDrag.resolve(items) { payload in
-                    switch payload {
-                    case .project(let project): _ = workspace.split(project: project, beside: pane.id, after: after)
-                    case .pane(let from): workspace.move(from, beside: pane.id, after: after)
-                    }
-                }
-            }.accessibilityHidden(true)
-    }
+
 }
 
 private struct StreamTitleEdit {

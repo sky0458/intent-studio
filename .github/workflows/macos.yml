@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace, feat/v5-intent-stream, feat/v5.1-parallel-workspace]
+    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace, feat/v5-intent-stream, feat/v5.1-parallel-workspace, fix/v5.1-native-workspace-drop]
   pull_request:
   workflow_dispatch:
 
@@ -134,4 +134,19 @@ jobs:
           print("PASS: 100 projects / 10,000 intents / 6 AppKit lanes")
           print("Native anchor error (points):", data["prependErrorPoints"], "Filesystem catalog (ms):", data["indexMS"])
           print("In-memory project cursor P95 (ms, not screen latency):", samples[math.ceil(len(samples) * .95)-1])
+          PY
+      - name: Verify native project drag targets and safe click-away editing
+        run: |
+          "$INTENT_TEST_BINARY" --workspace-pointer-native-diagnostics "$RUNNER_TEMP/pointer-native"
+          python3 - "$RUNNER_TEMP/pointer-native/workspace-pointer-native.json" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          keys = ("nativeMouseThreshold", "nativeDragItem", "nativeDropRegistration", "idleDropPassesMouse",
+                  "edgeGeometry", "feedbackActuallyPainted", "rightHitTest", "hoverClearsOnExit", "badSourceRefused",
+                  "rightDropCreatesNarrowSplit", "selectedSplitVisible", "leftDropReorders", "cancelledDragStale",
+                  "leftDropCreatesSplit", "editorInnerSwitchStaysOpen", "otherWindowKeepsEditor",
+                  "outsideSavesBothWithoutVersion", "imeRetainsNativeBuffer", "conflictRetainsUnsavedBuffer",
+                  "quickEmptyDiscard", "quickRealDraftSavesAndFolds")
+          assert all(r[key] for key in keys) and r["actualRightTargetWidth"] >= 75, r
+          print("PASS: native host hit-testing, drawn drop feedback and non-destructive click-away")
           PY

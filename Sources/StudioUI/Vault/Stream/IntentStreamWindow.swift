@@ -1,7 +1,6 @@
 import AppKit
 import StudioCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 public struct IntentStreamWindow: View {
     @State private var workspace: StreamWorkspace
@@ -163,6 +162,7 @@ public struct IntentStreamWindow: View {
                     lanes(available: available, height: geometry.size.height)
                 }
             }
+            .background(StreamWindowPointerBridge(interaction: workspace.pointer))
             .onAppear { workspace.width = geometry.size.width }
             .onChange(of: geometry.size.width) { _, width in workspace.width = width }
         }
@@ -170,24 +170,31 @@ public struct IntentStreamWindow: View {
 
     private func lanes(available: Double, height: Double) -> some View {
         let sizes = workspace.fitWidths(available)
-        return ScrollView(.horizontal) {
-            HStack(spacing: 0) {
-                ForEach(Array(workspace.panes.enumerated()), id: \.element.id) { index, pane in
-                    StreamTimelinePane(pane: pane, workspace: workspace, openMaterials: {
-                        if let entry = pane.selection {
-                            Task {
-                                if workspace.documents.demand != entry.demand, !(await pane.activate(entry, mount: false)) { return }
-                                materials.present(workspace: workspace, theme: theme, scope: .demand)
-                            }
-                        } else { materials.present(workspace: workspace, theme: theme, scope: .project) }
-                    }).frame(width: sizes[pane.id] ?? 255, height: height)
-                    if workspace.panes.indices.contains(index + 1) {
-                        StreamLaneDivider(workspace: workspace, first: pane.id, second: workspace.panes[index + 1].id, sizes: sizes)
+        let overflowing = sizes.values.reduce(0, +) > available + 1
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(Array(workspace.panes.enumerated()), id: \.element.id) { index, pane in
+                        StreamTimelinePane(pane: pane, workspace: workspace, openMaterials: {
+                            if let entry = pane.selection {
+                                Task {
+                                    if workspace.documents.demand != entry.demand, !(await pane.activate(entry, mount: false)) { return }
+                                    materials.present(workspace: workspace, theme: theme, scope: .demand)
+                                }
+                            } else { materials.present(workspace: workspace, theme: theme, scope: .project) }
+                        }).frame(width: sizes[pane.id] ?? 255, height: height)
+                            .id(pane.id)
+                        if workspace.panes.indices.contains(index + 1) {
+                            StreamLaneDivider(workspace: workspace, first: pane.id, second: workspace.panes[index + 1].id, sizes: sizes)
+                        }
                     }
                 }
-            }
-        }.scrollBounceBehavior(.basedOnSize)
-            .accessibilityIdentifier("intent-workspace-splits")
+            }.scrollBounceBehavior(.basedOnSize)
+                .accessibilityIdentifier("intent-workspace-splits")
+                .onChange(of: workspace.activePane, initial: true) { _, selected in
+                    if overflowing, let selected { proxy.scrollTo(selected, anchor: .center) }
+                }
+        }
     }
 
     private var navigator: some View {
@@ -251,12 +258,8 @@ public struct IntentStreamWindow: View {
             }.buttonStyle(.plain)
                 .padding(StudioMetrics.tight)
                 .background(workspace.focused?.project == project.name ? StudioPalette.selectionWash : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .onDrag { StreamLaneDrag.provider(.project(project.name)) }
-                .onDrop(of: [StreamLaneDrag.type], isTargeted: nil) { providers in
-                    StreamLaneDrag.resolve(providers) { type in if case .project(let source) = type {
-                        workspace.orderProject(source, before: project.name)
-                    } }
-                }
+                .background(StreamLaneDragSource(interaction: workspace.pointer, source: .project(project.name), label: project.name))
+                .overlay(StreamLaneDropTarget(interaction: workspace.pointer, destination: .beforeProject(project.name)))
                 .contextMenu {
                     if let focus = workspace.focused?.id {
                         Button("在左侧分屏打开", systemImage: "rectangle.lefthalf.inset.filled") { _ = workspace.split(project: project.name, beside: focus, after: false) }
@@ -319,36 +322,6 @@ private struct WorkspaceProjectEdit {
 struct StreamInitialFocus: ViewModifier {
     @FocusState private var focused: Bool
     func body(content: Content) -> some View { content.focused($focused).onAppear { focused = true } }
-}
-
-@MainActor enum StreamLaneDrag {
-    enum Source: Sendable { case project(String), pane(UUID) }
-    static let type = UTType(exportedAs: "com.sky0458.intent-studio.workspace-lane-token")
-    private static var tickets: [UUID: Source] = [:]
-    private static var recent: [UUID] = []
-
-    static func provider(_ value: Source) -> NSItemProvider {
-        let id = UUID()
-        tickets[id] = value
-        recent.append(id)
-        if recent.count > 16 { tickets[recent.removeFirst()] = nil }
-        let provider = NSItemProvider()
-        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { completion in
-            completion(Data(id.uuidString.utf8), nil); return nil
-        }
-        return provider
-    }
-
-    static func resolve(_ providers: [NSItemProvider], action: @escaping @MainActor @Sendable (Source) -> Void) -> Bool {
-        guard let item = providers.first(where: { $0.hasItemConformingToTypeIdentifier(type.identifier) }) else { return false }
-        item.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
-            guard let data, data.count == 36, let nonce = UUID(uuidString: String(decoding: data, as: UTF8.self)) else { return }
-            Task { @MainActor in
-                if let value = tickets.removeValue(forKey: nonce) { action(value) }
-            }
-        }
-        return true
-    }
 }
 
 struct StreamResizeHandle: View {

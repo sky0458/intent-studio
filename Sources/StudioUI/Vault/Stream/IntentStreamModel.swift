@@ -422,22 +422,26 @@ final class IntentStreamModel: Identifiable {
         part = documents.focused
     }
 
-    func yieldEditor() async throws {
+    func hideEditorsAfterSaving() throws {
         try documents.prepareToLeaveStream()
         sequence = UUID()
         activationWorker?.cancel(); revisionWorker?.cancel()
         historyRequest = UUID(); readingHistory = false
         rememberReader()
-        await parkEditor()
+        mountedID = nil
         documents.stopPreview()
         documents.setStreamShelf(false)
     }
 
-    private func parkEditor() async {
-        guard mountedID != nil else { return }
-        mountedID = nil
-        // Let SwiftUI dismantle the outgoing native host before creating the
-        // next. The one parked TextKit view then resumes its own Undo history.
+    func yieldEditor() async throws {
+        let wasMounted = mountedID != nil
+        try hideEditorsAfterSaving()
+        if wasMounted { await waitForEditorRemoval() }
+    }
+
+    func waitForEditorRemoval() async {
+        // Give SwiftUI a chance to dismantle the outgoing host so each
+        // parked native editor can retain its own Undo/selection history.
         for _ in 0..<14 {
             await Task.yield()
             if documents.streamMountedEditorCount == 0 { break }
@@ -445,12 +449,16 @@ final class IntentStreamModel: Identifiable {
         }
     }
 
+    private func parkEditor() async {
+        guard mountedID != nil else { return }
+        mountedID = nil
+        await waitForEditorRemoval()
+    }
+
     func closeEditor() async {
-        do {
-            try documents.prepareToLeaveStream()
-            try await yieldEditor()
-            workspace?.changed()
-        } catch { documents.error = error.localizedDescription }
+        if let workspace { workspace.closeEditorIfCurrent(self); return }
+        do { try await yieldEditor() }
+        catch { documents.error = error.localizedDescription }
     }
 
     private func leaveSelection() {

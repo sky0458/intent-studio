@@ -89,6 +89,7 @@ public final class StreamWorkspace {
     var materialLocate: VaultAttachment?
     var panelImporting = false
 
+    @ObservationIgnored lazy var pointer = StreamWindowInteraction(workspace: self)
     @ObservationIgnored private weak var observed: VaultStore?
     @ObservationIgnored private var refreshing: Task<VaultStreamIndex, Error>?
     @ObservationIgnored private var refreshToken = UUID()
@@ -109,7 +110,9 @@ public final class StreamWorkspace {
         let available = width - (showNavigation ? navigationWidth : 0)
         // Width decides the useful maximum. Hard safety ceiling only
         // guards corrupt preferences or exceptionally large desktops.
-        return max(1, min(16, Int(available / 286)))
+        // A compact window can still open the requested second split.
+        // Its new lane will be revealed in the horizontal viewport.
+        return max(2, min(16, Int(available / 286)))
     }
     var orderedProjects: [VaultProject] {
         let rank = Dictionary(projectOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
@@ -213,12 +216,85 @@ public final class StreamWorkspace {
         defer { switching = false }
         do {
             if let old = panes.first(where: { $0.id == editingPane }) { try await old.yieldEditor() }
-            else { try documents.prepareToLeaveStream() }
+            else {
+                try documents.prepareToLeaveStream()
+                if documents.streamMountedEditorCount > 0 { await pane.waitForEditorRemoval() }
+            }
             guard panes.contains(where: { $0 === pane }), !Task.isCancelled else { return false }
             editingPane = pane.id
             focus(pane)
             return true
         } catch { documents.error = error.localizedDescription; return false }
+    }
+
+    func externalEditor(at point: NSPoint, window: NSWindow) -> StreamEditorFocusStamp? {
+        guard let id = editingPane, let pane = panes.first(where: { $0.id == id }),
+              let demand = pane.mountedID, !pane.viewport.contains(point, in: window, marker: "demand:" + demand) else { return nil }
+        return .init(pane: id, demand: demand, selection: documents.selectionID)
+    }
+
+    func externalQuick(at point: NSPoint, window: NSWindow) -> StreamQuickFocusStamp? {
+        guard let pane = focused, let draft = pane.quick,
+              !pane.viewport.contains(point, in: window, marker: "quick:" + draft.id.uuidString) else { return nil }
+        return .init(pane: pane.id, id: draft.id)
+    }
+
+    func finishOutsideClick(editor: StreamEditorFocusStamp?, quick: StreamQuickFocusStamp?) {
+        if let editor, editor.pane == editingPane, editor.selection == documents.selectionID,
+           let pane = panes.first(where: { $0.id == editor.pane }), pane.mountedID == editor.demand {
+            closeEditorIfCurrent(pane)
+        }
+        if let quick, let pane = panes.first(where: { $0.id == quick.pane }), let draft = pane.quick,
+           draft.id == quick.id, !draft.busy, !draft.composing {
+            if draft.effective { _ = saveQuick(pane, activate: false) }
+            else { pane.quick = nil }
+        }
+    }
+
+    func closeEditorIfCurrent(_ pane: IntentStreamModel) {
+        guard editingPane == pane.id, !switching else { return }
+        do {
+            try pane.hideEditorsAfterSaving()
+            editingPane = nil
+            changed()
+        } catch { documents.error = error.localizedDescription }
+    }
+
+    func validLaneSource(_ source: StreamLaneSource) -> Bool {
+        switch source {
+        case .project(let name): index.projects.contains { $0.name == name }
+        case .pane(let id): panes.contains { $0.id == id }
+        }
+    }
+
+    func canDropLane(_ source: StreamLaneSource, on destination: StreamLaneDestination, after: Bool) -> Bool {
+        guard validLaneSource(source) else { return false }
+        switch (source, destination) {
+        case (.project(let source), .beforeProject(let target)):
+            return source != target && index.projects.contains { $0.name == target }
+        case (.pane(let from), .pane(let target)):
+            return from != target && panes.contains { $0.id == target }
+        case (.project(let name), .pane(let target)):
+            guard let pane = panes.first(where: { $0.id == target }), pane.project != name else { return false }
+            return panes.count < allowedSplits || panes.contains { $0.project == name }
+        default: return false
+        }
+    }
+
+    @discardableResult
+    func acceptLane(_ source: StreamLaneSource, on destination: StreamLaneDestination, after: Bool) -> Bool {
+        guard canDropLane(source, on: destination, after: after) else { return false }
+        switch (source, destination) {
+        case (.project(let name), .pane(let target)): return split(project: name, beside: target, after: after)
+        case (.pane(let id), .pane(let target)):
+            move(id, beside: target, after: after)
+            if let lane = panes.first(where: { $0.id == id }) { focus(lane) }
+            return true
+        case (.project(let source), .beforeProject(let target)):
+            orderProject(source, before: target)
+            return true
+        default: return false
+        }
     }
 
     func openProject(_ project: String?) async {
