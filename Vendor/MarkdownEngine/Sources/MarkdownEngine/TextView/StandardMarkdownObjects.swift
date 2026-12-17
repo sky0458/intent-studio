@@ -505,6 +505,24 @@ extension NativeTextView {
 }
 
 extension MarkdownEditorAccess {
+    public static func registerObjectUndo(in manager: UndoManager, name: String, _ register: () -> Void) {
+        // Never close an AppKit-owned event group. Foundation has already
+        // installed a run-loop observer to close it and would crash if it
+        // fired after somebody closed the group manually.
+        if manager.isUndoing || manager.isRedoing || manager.groupingLevel > 0 {
+            register()
+            manager.setActionName(name)
+            return
+        }
+        let automatic = manager.groupsByEvent
+        if automatic { manager.groupsByEvent = false }
+        manager.beginUndoGrouping()
+        register()
+        manager.setActionName(name)
+        manager.endUndoGrouping()
+        if automatic { manager.groupsByEvent = true }
+    }
+
     public static func interactiveBounds(of reference: MarkdownLinkEvent, in view: NSTextView) -> NSRect? {
         guard let editor = view as? NativeTextView else { return nil }
         editor.ensureVisibleLayout()
@@ -561,13 +579,15 @@ extension MarkdownEditorAccess {
 
     public static func replaceObjectPair(left: NSTextView, right: NSTextView,
                                          leftMutation: MarkdownTextMutation, rightMutation: MarkdownTextMutation,
+                                         canApply: @escaping () -> Bool = { true },
                                          blocked: @escaping () -> Void) -> Bool {
         guard left !== right, leftMutation.range.location <= left.string.utf16.count,
             NSMaxRange(leftMutation.range) <= left.string.utf16.count,
             rightMutation.range.location <= right.string.utf16.count,
             NSMaxRange(rightMutation.range) <= right.string.utf16.count else { return false }
-        let edit = PairedObjectEdit(left, right, leftMutation: leftMutation, rightMutation: rightMutation, blocked: blocked)
-        return edit.apply(forward: true)
+        let edit = PairedObjectEdit(left, right, leftMutation: leftMutation, rightMutation: rightMutation,
+                                   canApply: canApply, blocked: blocked)
+        return edit.schedule()
     }
 
     public static func replaceObjectSource(in view: NSTextView, range: NSRange, expected: String, replacement: String,
@@ -593,19 +613,37 @@ extension MarkdownEditorAccess {
     let rightBefore: String
     let leftAfter: String
     let rightAfter: String
+    let canApply: () -> Bool
     let blocked: () -> Void
 
     init(_ left: NSTextView, _ right: NSTextView, leftMutation: MarkdownTextMutation,
-         rightMutation: MarkdownTextMutation, blocked: @escaping () -> Void) {
+         rightMutation: MarkdownTextMutation, canApply: @escaping () -> Bool, blocked: @escaping () -> Void) {
         self.left = left; self.right = right
         leftBefore = left.string; rightBefore = right.string
         leftAfter = (leftBefore as NSString).replacingCharacters(in: leftMutation.range, with: leftMutation.replacement)
         rightAfter = (rightBefore as NSString).replacingCharacters(in: rightMutation.range, with: rightMutation.replacement)
-        self.blocked = blocked
+        self.canApply = canApply; self.blocked = blocked
+    }
+
+    func schedule() -> Bool {
+        guard let undo = left?.undoManager, canApply() else { return false }
+        if undo.groupingLevel == 0 { return apply(forward: true) }
+        // Wait for the prior native event to actually finish, then verify
+        // both unchanged buffers before moving anything. This is not a
+        // delayed stale edit: the demand and exact source are fenced below.
+        Task { @MainActor in
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(4))
+                guard canApply(), let manager = left?.undoManager else { blocked(); return }
+                if manager.groupingLevel == 0 { _ = apply(forward: true); return }
+            }
+            blocked()
+        }
+        return true
     }
 
     func apply(forward: Bool) -> Bool {
-        guard let left, let right, let manager = left.undoManager,
+        guard canApply(), let left, let right, let manager = left.undoManager,
               left.isEditable, right.isEditable, !left.hasMarkedText(), !right.hasMarkedText() else { blocked(); return false }
         let fromL = forward ? leftBefore : leftAfter, toL = forward ? leftAfter : leftBefore
         let fromR = forward ? rightBefore : rightAfter, toR = forward ? rightAfter : rightBefore
@@ -641,10 +679,11 @@ extension MarkdownEditorAccess {
         let appliedRight = appliedLeft && replace(right, fromR, toR)
         if appliedLeft && !appliedRight { _ = replace(left, toL, fromL) }
         guard appliedRight else { blocked(); return false }
-        manager.registerUndo(withTarget: left) { [pair = self] _ in
-            MainActor.assumeIsolated { _ = pair.apply(forward: !forward) }
+        MarkdownEditorAccess.registerObjectUndo(in: manager, name: "跨编辑器移动附件") {
+            manager.registerUndo(withTarget: left) { [pair = self] _ in
+                MainActor.assumeIsolated { _ = pair.apply(forward: !forward) }
+            }
         }
-        manager.setActionName("跨编辑器移动附件")
         return true
     }
 }

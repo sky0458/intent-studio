@@ -142,15 +142,21 @@ import SwiftUI
         try checkpoint(report.historyUnchanged, "工作稿粘贴写穿 Prompt 历史")
         let bodyBytes = try store.read(.requirement, of: demand)
         try checkpoint(bodyBytes.value.utf8.elementsEqual(body.utf8), "纯对象选择或复制修改正文原字节")
+        // Leave a previous native edit in this event to prove object undo
+        // does not consume the preceding ordinary typing group.
+        other.insertText("上一步", replacementRange: NSRange(location: other.string.utf16.count, length: 0))
         let leftBefore = other.string, rightBefore = requirement.string
+        var rejectedPair = false
         let l = MarkdownTextMutation(range: NSRange(location: leftBefore.utf16.count, length: 0), replacement: "合成新位置")
         let r = MarkdownTextMutation(range: notes[0].range, replacement: "")
         let paired = MarkdownEditorAccess.replaceObjectPair(left: other, right: requirement,
-            leftMutation: l, rightMutation: r, blocked: {})
-        guard paired, let manager = other.undoManager else { throw VaultError.damaged("跨栏事务未执行") }
+            leftMutation: l, rightMutation: r, blocked: { rejectedPair = true })
+        guard paired, let manager = other.undoManager else { throw VaultError.damaged("跨栏事务未进入队列") }
+        try await wait { (other.string != leftBefore && requirement.string != rightBefore) || rejectedPair }
+        try checkpoint(!rejectedPair && other.string != leftBefore && requirement.string != rightBefore, "跨栏事务未执行")
         let afterLeft = other.string, afterRight = requirement.string
         manager.undo()
-        try checkpoint(other.string == leftBefore && requirement.string == rightBefore, "跨栏撤销未同时恢复两侧")
+        try checkpoint(other.string == leftBefore && requirement.string == rightBefore, "跨栏撤销未同时恢复两侧（事务拒绝=\(rejectedPair)，左右 UTF-16 \(other.string.utf16.count)/\(requirement.string.utf16.count)，预期 \(leftBefore.utf16.count)/\(rightBefore.utf16.count)）")
         manager.redo()
         try checkpoint(other.string == afterLeft && requirement.string == afterRight, "跨栏重做未同时恢复两侧")
         manager.undo()

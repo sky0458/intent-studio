@@ -14,14 +14,6 @@ import AppKit
 extension NativeTextView {
     override func mouseDown(with event: NSEvent) {
         if standardMouseDown(event) { return }
-        if configuration.standardMarkdownOnly, !configuration.interactiveObjects, event.clickCount == 2,
-           let coordinator = delegate as? NativeTextViewCoordinator {
-            let index = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
-            if let image = [index, index - 1].compactMap({ coordinator.standardLink(at: $0, in: self) }).first(where: \.image) {
-                standardHost?.activate?(image)
-                return
-            }
-        }
         // Was the click point on a link? Captured before super.mouseDown, which
         // may park the caret elsewhere. Used to rescue a dropped link click.
         let clickPointOnLink: Bool = {

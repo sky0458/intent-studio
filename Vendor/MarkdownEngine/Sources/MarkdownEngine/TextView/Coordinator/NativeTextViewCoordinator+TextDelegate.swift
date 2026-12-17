@@ -1040,10 +1040,8 @@ extension NativeTextViewCoordinator {
         // Record that the delegate ran this press, so mouseDown's fallback knows
         // AppKit didn't drop the dispatch.
         (textView as? NativeTextView)?.linkClickDidFire = true
-        if configuration.standardMarkdownOnly, let native = textView as? NativeTextView {
-            // Only a host-owned safe action can activate a link. Never let
-            // NSTextView, NSWorkspace, or Data Detectors open pasted content.
-            if !configuration.interactiveObjects { native.activateStandardLink(at: charIndex) }
+        if configuration.standardMarkdownOnly {
+            // Only an explicit object action may open a link.
             return true
         }
         // Edit zone: a click on the outer ~30% of a link's first/last visible char places the caret

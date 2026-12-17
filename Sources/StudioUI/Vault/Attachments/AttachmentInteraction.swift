@@ -393,12 +393,13 @@ struct AttachmentPreviewRequest: Identifiable {
         let old = previous ?? provider.style(link)
         provider.set(style, for: link)
         if register, old != style, let undo = view.undoManager {
-            undo.registerUndo(withTarget: self) { [weak view] target in
-                MainActor.assumeIsolated {
-                    if let view { target.applyStyle(old, link: link, in: view, register: true) }
+            MarkdownEditorAccess.registerObjectUndo(in: undo, name: "更改附件展示") {
+                undo.registerUndo(withTarget: self) { [weak view] target in
+                    MainActor.assumeIsolated {
+                        if let view { target.applyStyle(old, link: link, in: view, register: true) }
+                    }
                 }
             }
-            undo.setActionName("更改附件展示")
         }
         MarkdownEditorAccess.refreshObject(link, in: view)
         if !transient { persistOverrides() }
@@ -520,7 +521,9 @@ extension AttachmentInteraction {
                 let origin = MarkdownTextMutation(range: scope, replacement: remaining as String)
                 let receiver = MarkdownTextMutation(range: range, replacement: separated(entries, at: range.location, of: editor.string as NSString))
                 return MarkdownEditorAccess.replaceObjectPair(left: editor, right: transfer.editor,
-                    leftMutation: receiver, rightMutation: origin, blocked: { [weak self] in
+                    leftMutation: receiver, rightMutation: origin, canApply: { [weak self, weak source] in
+                        self?.current == true && source?.current == true
+                    }, blocked: { [weak self] in
                         self?.session?.error = "其中一栏已更改或关闭，未跨栏覆盖正文。"
                     })
             }

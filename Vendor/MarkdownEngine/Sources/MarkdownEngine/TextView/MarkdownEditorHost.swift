@@ -35,7 +35,6 @@ public struct MarkdownSourceSelection: Sendable {
     public var paste: ((NSPasteboard, NSRange) -> Bool)?
     public var drop: (([URL], NSRange) -> Bool)?
     public var dropObject: ((NSDraggingInfo, NSRange) -> Bool)?
-    public var activate: ((MarkdownLinkEvent) -> Void)?
     public var objects: MarkdownObjectHost?
     public var mounted: ((NSTextView) -> Void)?
 
@@ -69,10 +68,6 @@ extension NativeTextView {
         return standardHost?.paste?(board, selectedRange()) == true
     }
 
-    func activateStandardLink(at index: Int) {
-        guard index >= 0, !hasMarkedText(), let coordinator = delegate as? NativeTextViewCoordinator else { return }
-        coordinator.standardLink(at: index, in: self).map { standardHost?.activate?($0) }
-    }
 }
 
 extension NativeTextViewCoordinator {
@@ -132,17 +127,6 @@ extension NativeTextViewCoordinator {
             view.breakUndoCoalescing()
         }
         return true
-    }
-
-    func standardLink(at index: Int, in view: NativeTextView) -> MarkdownLinkEvent? {
-        let source = view.string
-        let ns = source as NSString
-        guard index < ns.length else { return nil }
-        let tokens = parsedDocument(for: source).tokens
-        guard let matched = tokens.first(where: {
-            ($0.kind == .link || $0.kind == .imageLink) && NSLocationInRange(index, $0.range)
-        }) else { return nil }
-        return StandardMarkdownInspection.link(matched, source: ns)
     }
 
     /// Presentation-only update: no replacement of the backing string, no

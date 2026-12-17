@@ -510,7 +510,17 @@ public final class VaultSession {
     func openMarkdown(_ reference: MarkdownReference, selection: UUID) {
         guard selection == selectionID, let demand, let store, progress == nil else { return }
         perform {
-            let url = try store.revealMarkdownAsset(reference, demand: demand)
+            let original = try store.attachmentInfo(reference, demand: demand)
+            let url = original.url
+            // A code file is opened for editing, not handed to a possibly
+            // executable/default script association (such as Python Launcher).
+            if original.kind == .text {
+                guard let textEdit = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+                    throw VaultError.unsupported("没有可用的纯文本编辑器，可在 Finder 定位原件")
+                }
+                NSWorkspace.shared.open([url], withApplicationAt: textEdit, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                return
+            }
             // Launch is always a separate explicit user action, never a render
             // or automatic URL callback. Refuse executable/application types.
             let ext = url.pathExtension.lowercased()
