@@ -604,6 +604,14 @@ extension MarkdownEditorAccess {
         (view as? NativeTextView)?.objects.selected ?? []
     }
 
+    public static func interactiveSourceRange(in view: NSTextView) -> NSRange? {
+        guard let editor = view as? NativeTextView, let range = editor.objects.source,
+              editor.configuration.interactiveSourceOffset == range.location,
+              let coordinator = editor.delegate as? NativeTextViewCoordinator,
+              coordinator.configuration.interactiveSourceOffset == range.location else { return nil }
+        return range
+    }
+
     public static func editObjectSource(_ link: MarkdownLinkEvent, in view: NSTextView) {
         guard let editor = view as? NativeTextView, editor.objectInteractionAvailable, editor.isEditable else { return }
         editor.window?.makeFirstResponder(editor)

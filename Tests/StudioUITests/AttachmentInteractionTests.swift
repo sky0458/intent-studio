@@ -16,6 +16,7 @@ import Testing
     #expect(result.readingMIMEClipboard)
     #expect(result.persistedSize)
     #expect(result.historyUnchanged)
+    #expect(result.localSourceOnly)
 }
 
 @Test func boundedDelimitedPreviewPreservesQuotedFieldsAndEscapes() throws {

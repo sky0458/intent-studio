@@ -18,6 +18,7 @@ import SwiftUI
         var pairedUndo = false
         var rangesSkipWebLinks = false
         var multiClipboard = false
+        var localSourceOnly = false
         var staleDropRefused = false
         var selectionCallMS: [Double] = []
     }
@@ -49,7 +50,7 @@ import SwiftUI
         let imported = try store.paste([.file(source)], at: NSRange(location: 0, length: 0), into: demand,
                                        expecting: store.read(.requirement, of: demand))
         guard let original = imported.assets.first else { throw VaultError.missing }
-        let body = "\(original.markdown)\n\n中间文本 👩🏽‍💻。\n\n[外部链接](https://example.invalid/)\n\n\(original.markdown)\n\n末尾\n"
+        let body = "\(original.markdown)\n\n中间文本 👩🏽‍💻。 [外部链接](https://example.invalid/)\n\n\(original.markdown)\n\n末尾\n"
         let prompt = "## Prompt V1\n\n\(original.markdown)\n\n保留这行。\n"
         _ = try store.save(body, to: .requirement, of: demand, expecting: imported.body)
         let saved = try store.save(prompt, to: .prompt, of: demand, expecting: store.read(.prompt, of: demand))
@@ -113,7 +114,8 @@ import SwiftUI
         try checkpoint(MarkdownEditorAccess.visibleImage(in: requirement, at: notes[0].range.location) == nil, "仅标题不应装入像素")
         try click(notes[0], count: 1, in: requirement)
         try checkpoint(MarkdownEditorAccess.interactiveSelection(in: requirement) == [notes[0]] &&
-            requirement.selectedRange().length == 0, "单击没有独立选中对象")
+            requirement.selectedRange().length == 0 && MarkdownEditorAccess.interactiveSourceRange(in: requirement) == nil,
+            "单击没有独立选中对象，或错误进入源码")
         try checkpoint(MarkdownEditorAccess.interactiveSelection(in: other).isEmpty, "两栏对象串选")
         try click(notes[1], count: 1, flags: .command, in: requirement)
         report.selectionCount = MarkdownEditorAccess.interactiveSelection(in: requirement).count
@@ -133,10 +135,31 @@ import SwiftUI
         board.clearContents()
         try click(notes[0], count: 2, in: requirement)
         try checkpoint(MarkdownEditorAccess.interactiveSelection(in: requirement).isEmpty, "双击必须离开对象模式")
-        try checkpoint(MarkdownEditorAccess.visibleImage(in: requirement, at: notes[1].range.location) != nil, "局部源码打开了其他图片")
+        try checkpoint(MarkdownEditorAccess.interactiveSourceRange(in: requirement) == notes[0].range,
+                       "双击没有精确打开当前对象的原文范围")
+        // The viewport-qualified bitmap marker is intentionally removed outside
+        // the visible source range, regardless of the editor's source mode.
+        // Observe the sibling only *after* bringing its range back into the
+        // true clip and allowing the existing viewport worker to settle.
+        let sibling = notes[1]
+        try await wait {
+            requirement.scrollRangeToVisible(sibling.range)
+            guard let range = MarkdownEditorAccess.visibleSourceRange(in: requirement),
+                  NSIntersectionRange(range, sibling.range).length > 0,
+                  let box = MarkdownEditorAccess.interactiveBounds(of: sibling, in: requirement),
+                  box.intersects(requirement.visibleRect) else { return false }
+            return MarkdownEditorAccess.visibleImage(in: requirement, at: sibling.range.location) != nil
+        }
+        let siblingBox = MarkdownEditorAccess.interactiveBounds(of: sibling, in: requirement)
+        let siblingVisible = siblingBox?.intersects(requirement.visibleRect) ?? false
+        report.localSourceOnly = MarkdownEditorAccess.interactiveSourceRange(in: requirement) == notes[0].range &&
+            siblingVisible && MarkdownEditorAccess.visibleImage(in: requirement, at: sibling.range.location) != nil
+        try checkpoint(report.localSourceOnly,
+                       "局部源码隔离或兄弟图片像素失败：visible=\(siblingVisible)，clip=\(requirement.visibleRect)，source=\(String(describing: MarkdownEditorAccess.interactiveSourceRange(in: requirement)))")
         // Escape through the actual NSTextView delegate, then select the title-only object.
-        try checkpoint(requirement.delegate?.textView?(requirement, doCommandBy: #selector(NSResponder.cancelOperation(_:))) == true,
-                       "Esc 未退出附件局部源码")
+        try checkpoint(requirement.delegate?.textView?(requirement, doCommandBy: #selector(NSResponder.cancelOperation(_:))) == true &&
+            MarkdownEditorAccess.interactiveSourceRange(in: requirement) == nil, "Esc 未退出附件局部源码")
+        requirement.scrollRangeToVisible(notes[0].range)
         try click(notes[0], count: 1, in: requirement)
         try checkpoint(MarkdownEditorAccess.routeInteractiveCommand(.copy, in: requirement, to: board), "对象复制没有路由")
         try await wait { board.data(forType: .png) != nil }

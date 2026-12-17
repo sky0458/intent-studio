@@ -72,7 +72,7 @@ jobs:
           import json, sys
           case = json.load(open(sys.argv[1]))
           assert case["selectionCount"] == 2 and case["fullPixels"] == [1200, 680], case
-          assert all(case[k] for k in ("originalBytes", "oneOriginal", "readingMIMEClipboard", "persistedSize", "historyUnchanged", "pairedUndo", "rangesSkipWebLinks", "multiClipboard", "staleDropRefused")), case
+          assert all(case[k] for k in ("originalBytes", "oneOriginal", "readingMIMEClipboard", "persistedSize", "historyUnchanged", "pairedUndo", "rangesSkipWebLinks", "multiClipboard", "localSourceOnly", "staleDropRefused")), case
           PY
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main'
