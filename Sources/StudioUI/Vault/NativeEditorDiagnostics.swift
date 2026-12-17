@@ -17,6 +17,8 @@ import SwiftUI
         let clipAfter: CGFloat
         let actualSourceWasVisible: Bool
         let viewportEntryMS: Double?
+        let lastImageFrameInClip: Bool
+        let lastVerifiedRasterInStorage: Bool
     }
 
     private struct Report: Encodable {
@@ -218,6 +220,7 @@ import SwiftUI
             var seen: [String: (start: UInt64, y: CGFloat)] = [:]
             var firstInk: [String: UInt64] = [:]
             var records: [String: Sample] = [:]
+            var status: [String: (inClip: Bool, hasRaster: Bool, y: CGFloat)] = [:]
             func currentViewport() -> NSRange? {
                 let visible = MarkdownEditorAccess.visibleSourceRange(in: scroll)
                 let now = ticks()
@@ -225,11 +228,11 @@ import SwiftUI
                 if let visible {
                     for link in positions where records[link.href] == nil && NSIntersectionRange(visible, link.range).length > 0 {
                         if seen[link.href] == nil { seen[link.href] = (now, origin) }
-                        if firstInk[link.href] == nil, MarkdownEditorAccess.localImageIntersectsViewport(in: scroll, source: link.range) {
-                            firstInk[link.href] = now
-                        }
-                        guard let ink = firstInk[link.href], let input = seen[link.href],
-                              let image = MarkdownEditorAccess.visibleImage(in: scroll, at: link.range.location),
+                        let inClip = MarkdownEditorAccess.localImageIntersectsViewport(in: scroll, source: link.range)
+                        if firstInk[link.href] == nil, inClip { firstInk[link.href] = now }
+                        let raster = MarkdownEditorAccess.visibleImage(in: scroll, at: link.range.location)
+                        status[link.href] = (inClip, raster != nil, origin)
+                        guard let ink = firstInk[link.href], let input = seen[link.href], inClip, let image = raster,
                               let drawn = MarkdownEditorAccess.visibleLocalImagePixel(in: scroll, source: link.range),
                               drawn[3] >= 220, abs(Int(drawn[0]) - Int(drawn[2])) >= 25 else { continue }
                         // Fixtures are saturated blue/orange. A placeholder
@@ -238,7 +241,8 @@ import SwiftUI
                         if let pixels = image.cgImage(forProposedRect: &frame, context: nil, hints: nil) {
                             records[link.href] = Sample(file: link.label, pass: pass, milliseconds: elapsed(ink),
                                 pixels: [pixels.width, pixels.height], paintedRGBA: drawn, clipBefore: input.y,
-                                clipAfter: origin, actualSourceWasVisible: true, viewportEntryMS: Double(ink - sweep) / 1_000_000)
+                                clipAfter: origin, actualSourceWasVisible: true, viewportEntryMS: Double(ink - sweep) / 1_000_000,
+                                lastImageFrameInClip: true, lastVerifiedRasterInStorage: true)
                         }
                     }
                 }
@@ -270,17 +274,35 @@ import SwiftUI
                     if endHits >= 4 { break }
                 } else { endHits = 0 }
             }
-            // A sweep can straddle a real block resize while an image arrives.
-            // Confirm any unvisited range with TextKit's native source reveal;
-            // do not request it or count a hit until its actual clip includes it.
+            // A sweep can straddle a real block resize. AppKit's zero-length
+            // scrollRangeToVisible aligns the source caret, not the image's
+            // paragraph; at a clip edge the async reflow can move its ink out.
+            // Center the native TextKit fragment while it settles. This is a
+            // paint-coverage check; native scrolling timestamps remain in the
+            // first sweep and no raster is counted without true clip + pixel.
+            func centerFragment(for range: NSRange) {
+                guard let layout = scroll.textLayoutManager, let content = layout.textContentManager,
+                      let point = content.location(content.documentRange.location, offsetBy: range.location),
+                      let document = scroller.documentView else { return }
+                let target = NSTextRange(location: point)
+                layout.ensureLayout(for: target)
+                guard let fragment = layout.textLayoutFragment(for: point), fragment.state == .layoutAvailable else { return }
+                let contentY = fragment.layoutFragmentFrame.midY + scroll.textContainerOrigin.y
+                var bounds = clip.bounds
+                bounds.origin.y = scroll.convert(NSPoint(x: 0, y: contentY), to: document).y - bounds.height * 0.5
+                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                scroller.reflectScrolledClipView(clip)
+            }
             for link in positions where records[link.href] == nil {
-                scroll.scrollRangeToVisible(NSRange(location: link.range.location, length: 0))
-                _ = currentViewport()
-                for _ in 0..<35 {
-                    try await Task.sleep(for: .milliseconds(25))
+                for attempt in 0..<35 {
+                    if attempt.isMultiple(of: 5),
+                       !MarkdownEditorAccess.localImageIntersectsViewport(in: scroll, source: link.range) {
+                        centerFragment(for: link.range)
+                    }
                     host.layoutSubtreeIfNeeded()
                     _ = currentViewport()
                     if records[link.href] != nil { break }
+                    try await Task.sleep(for: .milliseconds(25))
                 }
             }
             for link in positions {
@@ -289,9 +311,11 @@ import SwiftUI
                     let entry = seen[link.href]
                     report.imageMS.append(Sample(file: link.label, pass: pass,
                         milliseconds: firstInk[link.href].map(elapsed) ?? elapsed(sweep), pixels: [], paintedRGBA: [],
-                        clipBefore: entry?.y ?? 0, clipAfter: clip.bounds.minY,
+                        clipBefore: entry?.y ?? 0, clipAfter: status[link.href]?.y ?? clip.bounds.minY,
                         actualSourceWasVisible: entry != nil,
-                        viewportEntryMS: firstInk[link.href].map { Double($0 - sweep) / 1_000_000 }))
+                        viewportEntryMS: firstInk[link.href].map { Double($0 - sweep) / 1_000_000 },
+                        lastImageFrameInClip: status[link.href]?.inClip ?? false,
+                        lastVerifiedRasterInStorage: status[link.href]?.hasRaster ?? false))
                 }
             }
             report.rss.append(resident())

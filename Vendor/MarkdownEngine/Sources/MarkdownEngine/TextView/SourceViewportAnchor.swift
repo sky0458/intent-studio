@@ -66,13 +66,22 @@ extension NativeTextView {
     }
 }
 
+enum SourceViewportGeometry {
+    static func containerBounds(of clip: CGRect, origin: CGPoint) -> CGRect? {
+        let shifted = clip.offsetBy(dx: -origin.x, dy: -origin.y)
+        let leading = max(0, shifted.minX), top = max(0, shifted.minY)
+        // The insets consume viewport area only where it intersects their
+        // empty bands. Subtracting the inset from its size on every scroll
+        // discarded the bottom/right strip on already-scrolled pages.
+        guard shifted.maxX > leading, shifted.maxY > top else { return nil }
+        return CGRect(x: leading, y: top, width: shifted.maxX - leading, height: shifted.maxY - top)
+    }
+}
+
 extension NativeTextView {
     func visibleTextContainerBounds() -> NSRect? {
         guard let clip = enclosingScrollView?.contentView, clip.bounds.width > 1, clip.bounds.height > 1 else { return nil }
-        let rect = convert(clip.bounds, from: clip)
-        let origin = textContainerOrigin
-        return NSRect(x: max(0, rect.minX - origin.x), y: max(0, rect.minY - origin.y),
-                      width: max(1, rect.width - origin.x), height: max(1, rect.height - origin.y))
+        return SourceViewportGeometry.containerBounds(of: convert(clip.bounds, from: clip), origin: textContainerOrigin)
     }
 
     /// Use actual AppKit clip geometry. A TextKit viewportRange can still refer

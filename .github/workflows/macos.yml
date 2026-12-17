@@ -52,7 +52,8 @@ jobs:
           assert report["splitMismatches"] == 0, report["splitMismatches"]
           samples = report["imageMS"]
           assert len(samples) == 40, len(samples)
-          misses = [(s["pass"], s["file"], s["actualSourceWasVisible"], s["clipAfter"])
+          misses = [(s["pass"], s["file"], s["actualSourceWasVisible"], s["clipAfter"],
+                     s["lastImageFrameInClip"], s["lastVerifiedRasterInStorage"])
                     for s in samples if not s["actualSourceWasVisible"] or not s["pixels"] or not s["paintedRGBA"]]
           assert not misses, misses
           assert all(w > 0 and h > 0 and abs(w / h - (16 / 9)) < 0.02

@@ -1,6 +1,6 @@
 # Intent Studio
 
-**Intent Stream V5.0 候选（0.5.0，Build 12）· macOS 14+ · Swift / SwiftUI / AppKit**
+**Intent Stream V5.0 候选（0.5.0，Build 13）· macOS 14+ · Swift / SwiftUI / AppKit**
 
 一条时间轴同时处理多个项目。需求按最后有效修改时间倒序，点卡片就能在原位写 Prompt，不必先进入项目。所有源文件留在所选资源库，不需要模型、联网服务或数据库。
 
@@ -16,15 +16,15 @@
 
 ~~~sh
 swift test -j 2
-INTENT_DIST_DIR="$PWD/dist/stream-build-12" ./Scripts/package.sh
-codesign --verify --deep --strict "dist/stream-build-12/Intent Studio.app"
+INTENT_DIST_DIR="$PWD/dist/stream-build-13" ./Scripts/package.sh
+codesign --verify --deep --strict "dist/stream-build-13/Intent Studio.app"
 ~~~
 
 手动测试可指定独立合成库，不切换默认库或覆盖现有 App：
 
 ~~~sh
 scratch="$(mktemp -d)"
-app="$PWD/dist/stream-build-12/Intent Studio.app"
+app="$PWD/dist/stream-build-13/Intent Studio.app"
 "$app/Contents/MacOS/IntentStudio" --vault-example "$scratch/演示库"
 open -n "$app" --args --vault "$scratch/演示库"
 ~~~
@@ -50,7 +50,7 @@ open -n "$app" --args --vault "$scratch/演示库"
 ## 验收和源码
 
 ~~~sh
-app="$PWD/dist/stream-build-12/Intent Studio.app/Contents/MacOS/IntentStudio"
+app="$PWD/dist/stream-build-13/Intent Studio.app/Contents/MacOS/IntentStudio"
 ./Scripts/smoke.sh "$app"
 "$app" --intent-stream-native-diagnostics "$(mktemp -d)/stream"
 ~~~
