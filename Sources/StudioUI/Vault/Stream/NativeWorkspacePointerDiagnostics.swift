@@ -80,25 +80,32 @@ import SwiftUI
             _ = stage.pointer.route(try event(.leftMouseDown, point, in: target))
             _ = stage.pointer.route(try event(.leftMouseUp, point, in: target))
         }
-        func drag(_ source: StreamLaneSource) throws -> PrivateWorkspaceDrag {
+        @MainActor func drag(_ source: StreamLaneSource) throws -> PrivateWorkspaceDrag {
             guard let marker = view(StreamLaneDragSourceView.self).first(where: { $0.source == source && !$0.visibleRect.isEmpty }) else {
                 throw VaultError.damaged("缺少实际已挂载的拖动源")
             }
             let p = marker.convert(middle(marker.visibleRect.intersection(marker.bounds)), to: nil)
-            var item: NSPasteboardWriting?
-            let begin: (StreamLaneDragSourceView, NSDraggingItem, NSEvent) -> Void = { actual, transfer, mouse in
-                if actual === marker && mouse.type == .leftMouseDragged { item = transfer.item as? any NSPasteboardWriting }
+            let recorder = WorkspaceDragRecorder()
+            let begin: @MainActor (StreamLaneDragSourceView, NSDraggingItem, NSEvent) -> Void = { actual, transfer, mouse in
+                if actual === marker && mouse.type == .leftMouseDragged {
+                    recorder.nonce = (transfer.item as? NSPasteboardItem)?.string(forType: StreamWindowInteraction.laneType)
+                }
             }
             _ = stage.pointer.route(try event(.leftMouseDown, p))
             let down = stage.pointer.pointerProbe
             _ = stage.pointer.route(try event(.leftMouseDragged, .init(x: p.x + 3, y: p.y)), begin: begin)
-            let below = item == nil && !stage.pointer.isDragging
+            let below = recorder.nonce == nil && !stage.pointer.isDragging
             let result = stage.pointer.route(try event(.leftMouseDragged, .init(x: p.x + 9, y: p.y)), begin: begin)
             report.nativeMouseThreshold = below && result == nil && stage.pointer.isDragging
-            guard let item else { throw VaultError.damaged("未产生原生 NSDraggingItem，源点 \(p)，按下时 \(down)，移动后 \(stage.pointer.pointerProbe)") }
+            guard let nonce = recorder.nonce, UUID(uuidString: nonce) != nil else {
+                throw VaultError.damaged("未产生原生 NSDraggingItem，源点 \(p)，按下时 \(down)，移动后 \(stage.pointer.pointerProbe)")
+            }
+            let probeItem = NSPasteboardItem()
+            probeItem.setString(nonce, forType: StreamWindowInteraction.laneType)
             board.clearContents()
-            report.nativeDragItem = board.writeObjects([item]) &&
-                board.string(forType: StreamWindowInteraction.laneType).flatMap(UUID.init(uuidString:)) != nil
+            let written = board.writeObjects([probeItem])
+            let receivedToken = board.string(forType: StreamWindowInteraction.laneType)
+            report.nativeDragItem = written && receivedToken == nonce
             try need(report.nativeMouseThreshold && report.nativeDragItem, "原生鼠标阈值与剪贴板载荷")
             return PrivateWorkspaceDrag(board: board, source: stage.pointer, window: window)
         }
@@ -260,6 +267,10 @@ import SwiftUI
                  report.outsideSavesBothWithoutVersion && report.imeRetainsNativeBuffer && report.conflictRetainsUnsavedBuffer &&
                  report.quickEmptyDiscard && report.quickRealDraftSavesAndFolds, "见 workspace-pointer-native.json")
     }
+}
+
+@MainActor private final class WorkspaceDragRecorder {
+    var nonce: String?
 }
 
 private final class PrivateWorkspaceDrag: NSObject, NSDraggingInfo {

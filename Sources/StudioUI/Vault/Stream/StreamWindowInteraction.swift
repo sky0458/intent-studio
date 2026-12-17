@@ -107,7 +107,7 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
 
     /// NSEvents are delivered by AppKit in production. The headless
     /// diagnostics can inject a recorder at the one WindowServer boundary.
-    func route(_ event: NSEvent, begin: ((StreamLaneDragSourceView, NSDraggingItem, NSEvent) -> Void)? = nil) -> NSEvent? {
+    func route(_ event: NSEvent, begin: (@MainActor (StreamLaneDragSourceView, NSDraggingItem, NSEvent) -> Void)? = nil) -> NSEvent? {
         guard let window, let workspace, event.window === window else { return event }
         let point = event.locationInWindow
         switch event.type {
