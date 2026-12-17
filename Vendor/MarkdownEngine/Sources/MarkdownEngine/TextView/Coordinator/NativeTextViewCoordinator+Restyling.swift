@@ -26,8 +26,12 @@ extension NativeTextViewCoordinator {
         // and the setAttributedString transfer below fire synchronously (71ms of
         // redundant styling on a 346k note); the necessary side effect is replayed once
         // at the end of this method.
+        let rebuild = ViewportTiming.begin()
         isRebuildingDocument = true
-        defer { isRebuildingDocument = false }
+        defer {
+            isRebuildingDocument = false
+            ViewportTiming.end("rebuild.total", rebuild)
+        }
         // A rebuild means a different document (or a mode flip): drop the caret
         // ink resolved for the old one instead of carrying it into this text.
         resolvedCaretColor = nil
@@ -69,10 +73,12 @@ extension NativeTextViewCoordinator {
         // force a spurious full-document restyle on the first keystroke).
         parseState.invalidate()
         pendingBacktickWindow = nil
-        backtickCensusNeedsRescan = false
-        previousBacktickCount = MarkdownDetection.tripleBacktickCount(in: nsDisplay)
         let fullRange = NSRange(location: 0, length: nsDisplay.length)
         let deferToViewport = configuration.standardMarkdownOnly && fullRange.length >= Self.viewportStylingThreshold
+        backtickCensusNeedsRescan = deferToViewport
+        // The first visible parse seeds the delimiter census for a long note.
+        // Reading the whole doc here delays even a plain first keystroke.
+        previousBacktickCount = deferToViewport ? 0 : MarkdownDetection.tripleBacktickCount(in: nsDisplay)
         if configuration.standardMarkdownOnly {
             configuration.standardImageRange = nil
             (textView as? NativeTextView)?.configuration.standardImageRange = nil
@@ -97,8 +103,9 @@ extension NativeTextViewCoordinator {
         // pages does the identical work in 78ms. So the whole styled string is built on a
         // DETACHED NSMutableAttributedString and handed to the live storage in ONE
         // transfer — the expensive first-touch happens off the layout-connected storage.
-        let built = NSMutableAttributedString(string: displayText)
-        built.setAttributes(baseAttrs, range: fullRange)
+        let built = ViewportTiming.measure("rebuild.backing") {
+            NSMutableAttributedString(string: displayText, attributes: baseAttrs)
+        }
 
         // Kept for the end-of-rebuild selection replay (see below); raw mode leaves it nil.
         var parsedForReplay: ParsedDocument?
@@ -178,10 +185,12 @@ extension NativeTextViewCoordinator {
 
         // ONE live-storage mutation carries the whole styled document across. This is the
         // only edit that touches the layout-connected storage.
-        textView.textStorage?.beginEditing()
-        textView.textStorage?.setAttributedString(built)
-        textView.textStorage?.endEditing()
-        if let restoredSelection {
+        ViewportTiming.measure("rebuild.install") {
+            textView.textStorage?.beginEditing()
+            textView.textStorage?.setAttributedString(built)
+            textView.textStorage?.endEditing()
+        }
+        if let restoredSelection, textView.selectedRange() != restoredSelection {
             textView.setSelectedRange(restoredSelection)
         }
 

@@ -34,6 +34,7 @@ import SwiftUI
         var caretMS: [Double] = []
         var splitMS: [Double] = []
         var splitMismatches = 0
+        var splitStartSourceOffsets: [Int] = []
         var inputMismatches = 0
         var imageMS: [Sample] = []
         var rss: [UInt64] = []
@@ -141,7 +142,27 @@ import SwiftUI
             if rounds % 60 == 0 { report.rss.append(resident()) }
             try await Task.sleep(for: .milliseconds(37))
         }
-        let trace = ProcessInfo.processInfo.environment["INTENT_V4_TRACE_PHASES"] == "1"
+        let environment = ProcessInfo.processInfo.environment
+        let trace = environment["INTENT_V4_TRACE_PHASES"] == "1"
+        if environment["INTENT_V4_SPLIT_BOTTOM"] == "1" {
+            // A separate stress condition: a real user who edits at the end
+            // should not pay a whole-document reflow on every width change.
+            for (_, view) in editors {
+                let end = view.string.utf16.count
+                view.scrollRangeToVisible(NSRange(location: end, length: 0))
+            }
+            for _ in 0..<18 {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(12))
+                if editors.allSatisfy({ (_, view) in
+                    MarkdownEditorAccess.visibleSourceRange(in: view).map { NSMaxRange($0) >= view.string.utf16.count - 64 } ?? false
+                }) { break }
+            }
+            guard editors.allSatisfy({ (_, view) in
+                MarkdownEditorAccess.visibleSourceRange(in: view).map { NSMaxRange($0) >= view.string.utf16.count - 64 } ?? false
+            }) else { throw VaultError.damaged("尾端压力验证未真正滚到两个文档末尾") }
+        }
+        report.splitStartSourceOffsets = editors.map { MarkdownEditorAccess.firstVisibleSourceOffset(in: $0.1) ?? -1 }
         for index in 0..<50 {
             if trace { print("V4SPLIT BEGIN \(index)") }
             let splitStart = ticks()

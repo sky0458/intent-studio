@@ -125,11 +125,13 @@ extension NativeTextView {
         return max(minimum, ceil(estimate + textContainerInset.height * 2))
     }
 
-    /// The cheap TextKit proposal is allowed to be approximate until the reader
-    /// reaches it. At that boundary resolve actual tail geometry once per change,
-    /// before the clip can clamp the user out of the last source lines.
+    /// At the scroll limit, resolve the last fragments inside TextKit's
+    /// current geometry. Computing the entire document here makes every
+    /// width change pay for all preceding paragraphs when reading at the end.
     @discardableResult
     private func settleStandardScrollableEnd(in scroll: NSScrollView) -> Bool {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("text.tail", started) }
         guard configuration.standardMarkdownOnly, scroll.contentView.bounds.width > 32,
               let coordinator = delegate as? NativeTextViewCoordinator else { return false }
         let width = textContainer?.size.width ?? frame.width
@@ -140,7 +142,7 @@ extension NativeTextView {
         // Latch before frame changes post their nested clip notifications.
         lastMeasuredStandardExtent = (width, revision, baseContentHeight)
         let lineHeight = layoutBridgeDefaultLineHeight(for: self.baseFont, using: layoutBridge)
-        let actual = measuredBaseContentHeight(minimumHeight: lineHeight, forceFullLayout: true)
+        let actual = measuredBaseContentHeight(minimumHeight: lineHeight)
         lastMeasuredStandardExtent = (width, revision, actual)
         guard abs(actual - baseContentHeight) > 0.5 else { return false }
         baseContentHeight = actual

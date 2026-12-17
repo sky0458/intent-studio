@@ -209,9 +209,11 @@ extension NativeTextViewCoordinator {
         if let request = host?.selection, lastHostSelection != request.serial {
             lastHostSelection = request.serial
             let selection = nativeSelection(request.range, in: view.string as NSString)
-            isRebuildingDocument = true
-            view.setSelectedRange(selection)
-            isRebuildingDocument = false
+            if view.selectedRange() != selection {
+                isRebuildingDocument = true
+                view.setSelectedRange(selection)
+                isRebuildingDocument = false
+            }
             if view.window?.firstResponder === view { view.scrollRangeToVisible(selection) }
         }
         if let focus = host?.focusSerial, focus > 0, focus != lastHostFocus, view.isEditable {
@@ -288,7 +290,8 @@ extension NativeTextViewCoordinator {
             let length = editor.textStorage?.length ?? 0
             let width = editor.textContainer?.size.width ?? 0
             let previous = self.configuration.standardImageRange
-            let refreshVisible = needsInitialViewportStyling || abs(lastImageViewportWidth - width) > 0.5
+            let firstStyling = needsInitialViewportStyling
+            let refreshVisible = firstStyling || abs(lastImageViewportWidth - width) > 0.5
             guard refreshVisible || next != previous else { return }
             needsInitialViewportStyling = false
             self.configuration.standardImageRange = next
@@ -296,6 +299,10 @@ extension NativeTextViewCoordinator {
             lastImageViewportWidth = width
             let source = editor.string
             let ns = source as NSString
+            if firstStyling && backtickCensusNeedsRescan {
+                previousBacktickCount = MarkdownDetection.tripleBacktickCount(in: ns)
+                backtickCensusNeedsRescan = false
+            }
             var ranges = self.parsedDocument(for: source).tokens.compactMap { token -> NSRange? in
                 guard token.kind == .imageLink, NSMaxRange(token.range) <= length else { return nil }
                 let now = NSIntersectionRange(next, token.range).length > 0
