@@ -339,7 +339,7 @@ private struct StreamQuickEditor: NSViewRepresentable {
         override func unmarkText() { super.unmarkText(); change?(string, hasMarkedText(), selectedRange()) }
         override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
             super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-            change?(self.string, hasMarkedText(), selectedRange())
+            change?(self.string, hasMarkedText(), self.selectedRange())
         }
         override func resignFirstResponder() -> Bool {
             let accepted = super.resignFirstResponder()
