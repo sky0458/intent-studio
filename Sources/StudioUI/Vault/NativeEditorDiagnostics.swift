@@ -27,6 +27,7 @@ import SwiftUI
         let cores = ProcessInfo.processInfo.processorCount
         let seconds: Double
         var mounted100kMS: Double?
+        var cold100kPhases: [String: Double] = [:]
         var inputToBinding100kMS: Double?
         var open100kMS: Double?
         var inputMS: [Double] = []
@@ -87,15 +88,29 @@ import SwiftUI
 
         var report = Report(seconds: seconds)
         let start = ticks()
-        try show(cold)
+        let cpuStart = cpuTicks()
+        try model.select(cold)
+        report.cold100kPhases["vaultSelect"] = elapsed(start)
+        let mount = ticks()
+        host.rootView = VaultWindow(session: model)
+        report.cold100kPhases["rootUpdate"] = elapsed(mount)
+        let layout = ticks()
+        host.layoutSubtreeIfNeeded()
+        report.cold100kPhases["hostLayout"] = elapsed(layout)
+        let focus = ticks()
         let first = try editor(.requirement, in: host)
         window.makeFirstResponder(first)
+        report.cold100kPhases["editorLookupAndFocus"] = elapsed(focus)
+        report.cold100kPhases["processCPUToMount"] = Double(cpuTicks() - cpuStart) / 1_000_000
         report.mounted100kMS = elapsed(start)
         first.insertText("测", replacementRange: NSRange(location: 0, length: 0))
         report.inputToBinding100kMS = elapsed(start)
         guard model.buffer(.requirement).text.utf16.count == 100_001 else { throw VaultError.damaged("冷打开后输入未反映在工作稿") }
         host.layoutSubtreeIfNeeded()
         report.open100kMS = elapsed(start)
+        if ProcessInfo.processInfo.environment["INTENT_V4_TRACE_PHASES"] == "1" {
+            print("V4COLD mount=\(report.mounted100kMS ?? 0) input=\(report.inputToBinding100kMS ?? 0) phases=\(report.cold100kPhases)")
+        }
 
         try show(work)
         let editors: [(VaultDocument, NSTextView)] = [
@@ -279,6 +294,12 @@ import SwiftUI
         }
         guard let view = find(root), view.isEditable else { throw VaultError.damaged("未挂载真实 TextKit 2 编辑器") }
         return view
+    }
+
+    private static func cpuTicks() -> UInt64 {
+        var time = timespec()
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time)
+        return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
     }
 
     private static func ticks() -> UInt64 { DispatchTime.now().uptimeNanoseconds }

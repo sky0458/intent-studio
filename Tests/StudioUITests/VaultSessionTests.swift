@@ -542,6 +542,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     let editor = try #require(descendants(host, of: NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
     let manager = try #require(editor.textLayoutManager)
     let backing = try #require(editor.textStorage)
+    #expect(editor.isRichText)  // Native attributes remain available without resetting the AppKit default.
     #expect(window.makeFirstResponder(editor))
     let cursor = NSRange(location: text.utf16.count, length: 0)
     editor.setSelectedRange(cursor)

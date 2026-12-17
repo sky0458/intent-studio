@@ -44,7 +44,7 @@ INTENT_STUDIO_BUILD_SHA="$(git rev-parse HEAD)" \
   --v4-native-diagnostics "$root" 60
 ~~~
 
-The report preserves the clip offsets, source visibility, and native drawing color for 20 PNG/JPEG files on each pass; timings distinguish cold mounting, committed input in the model, and the subsequent host layout. Split samples check the two mounted editors' settled geometry; RSS samples record resident memory, not private footprint. The native image renderer is rasterized offscreen inside the actual clip, not merely inspected for a cached bitmap. CI uses a 3-second functional run without treating its virtual host latency or lack of physical IME as performance acceptance.
+The report preserves the clip offsets, source visibility, and native drawing color for 20 PNG/JPEG files on each pass; timings distinguish cold vault selection, native mounting (including initial window layout), committed input in the model, and the subsequent host layout. Split samples check the two mounted editors' settled geometry; RSS samples record resident memory, not private footprint. The native image renderer is rasterized offscreen inside the actual clip, not merely inspected for a cached bitmap. CI uses a 3-second functional run without treating its virtual host latency or lack of physical IME as performance acceptance.
 
 The uploaded public artifact remains a main-branch release operation. Branch Actions may run build/test/sign/package validation without publishing an artifact.
 

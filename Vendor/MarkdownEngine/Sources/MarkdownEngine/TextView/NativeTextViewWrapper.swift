@@ -255,6 +255,8 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
     }
 
     public func makeNSView(context: Context) -> NSScrollView {
+        let started = ViewportTiming.begin()
+        defer { ViewportTiming.end("swiftui.makeAppKit", started) }
         if let parkingKey {
             EditorParking.mounted[parkingKey, default: 0] += 1
             // `makeCoordinator` already handed this view the parked coordinator; the
@@ -266,6 +268,7 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
                 return parked.scrollView
             }
         }
+        let scrollSetup = ViewportTiming.begin()
         let scrollView = ClampedScrollView()
         if configuration.standardMarkdownOnly {
             let clip = SourceTrackingClipView(frame: scrollView.contentView.frame)
@@ -287,8 +290,12 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
             right: configuration.safeAreaInsets.trailing
         )
 
+        ViewportTiming.end("make.scrollSetup", scrollSetup)
         // Require TextKit 2 even when the OS's generic NSTextView default differs.
+        let nativeInit = ViewportTiming.begin()
         let textView = NativeTextView(usingTextLayoutManager: true)
+        ViewportTiming.end("make.nativeInit", nativeInit)
+        let nativeConfig = ViewportTiming.begin()
 
         // Configure the auto-created text container.
         guard let textContainer = textView.textContainer,
@@ -320,7 +327,12 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         textView.insertionPointColor = configuration.theme.bodyText
         textView.isEditable = isEditable
         textView.isSelectable = true
-        textView.isRichText = true
+        // AppKit already starts rich. Redundantly setting this on a fresh
+        // NSTextView initializes system rich-text machinery synchronously.
+        let hadRichText = textView.isRichText
+        if !hadRichText {
+            ViewportTiming.measure("make.layout.enableRichText") { textView.isRichText = true }
+        }
         let initialState = configuration.standardMarkdownOnly ? nil
             : WikiLinkService.makeDisplayState(from: text) { configuration.services.wikiLinks.name(forID: $0) }
         // The standard source is installed once by the first update, after the
@@ -339,11 +351,15 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
         // Body compositing for the scroll-away header (clipsToBounds + redraw policy)
         // is applied by ScrollingHeaderController when a header is first supplied, so
         // header-less embedders keep AppKit's default rendering.
+        ViewportTiming.end("make.container", nativeConfig)
+        let fontSetup = ViewportTiming.begin()
         let font = NSFont(name: fontName, size: fontSize) ?? NSFont.systemFont(ofSize: fontSize)
         textView.font = font
         textView.baseFont = font
         textView.allowsUndo = true
         textView.isCursorExcluded = isCursorExcluded
+        ViewportTiming.end("make.font", fontSetup)
+        let inputSetup = ViewportTiming.begin()
         textView.isAutomaticSpellingCorrectionEnabled = configuration.spellChecking.automaticSpellingCorrection
         textView.isContinuousSpellCheckingEnabled = configuration.spellChecking.continuousSpellChecking
         textView.isGrammarCheckingEnabled = configuration.spellChecking.grammarChecking
@@ -357,8 +373,12 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
             textView.isAutomaticTextCompletionEnabled = false
         }
         textView.isAutomaticDashSubstitutionEnabled = false
+        ViewportTiming.end("make.input", inputSetup)
+        let dropSetup = ViewportTiming.begin()
         textView.onPasteImage = onPasteImage
         textView.fileDrop = fileDrop
+        ViewportTiming.end("make.drop", dropSetup)
+        let writingTools = ViewportTiming.begin()
         if #available(macOS 15.1, *) {
             // Inline: rewrites morph in place. On 15.1–26 the text below a rewrite dims
             // for the animation: AppKit's older path wants the text view directly in the
@@ -370,11 +390,14 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
                 WritingToolsEditTrackerFix.install()
             }
         }
+        ViewportTiming.end("make.writingTools", writingTools)
         // Create TextKit 2 layout bridge
         let bridge = LayoutBridge(textLayoutManager)
         context.coordinator.layoutBridge = bridge
         textView.layoutBridge = bridge
 
+        ViewportTiming.end("make.nativeConfig", nativeConfig)
+        let clipInstall = ViewportTiming.begin()
         let vpSize = scrollView.contentView.bounds.size
         if configuration.standardMarkdownOnly {
             // Intent Studio does not use an upstream in-scroller header or a
@@ -496,6 +519,7 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
             }
         })
         reconcileHeader(textView: textView, context: context)
+        ViewportTiming.end("make.clipInstall", clipInstall)
         return scrollView
     }
 
