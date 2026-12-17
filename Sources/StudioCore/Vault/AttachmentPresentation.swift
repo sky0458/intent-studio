@@ -150,6 +150,8 @@ public struct PresentationReferenceLedger: Sendable {
                                                      entry.presentation)
     }
 
+    public var hasOverrides: Bool { !records.isEmpty }
+    public var hasBlockPresentation: Bool { records.values.contains { $0.kind.hasPrefix("block:") } }
     public func isCurrent(_ text: String) -> Bool { source?.utf8.elementsEqual(text.utf8) == true }
     public static func revision(_ text: String) -> String { hash(text) }
 

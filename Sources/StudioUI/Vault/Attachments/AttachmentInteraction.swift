@@ -66,9 +66,9 @@ struct AttachmentPreviewRequest: Identifiable {
         let stored = await withTaskCancellationHandler { try? await work.value } onCancel: { work.cancel() }
         guard current, !Task.isCancelled else { return }
         let text = editor?.string ?? source
-        provider.reconcile(text, saved: stored ?? PresentationCatalog())
         available = true
         if let stored, !stored.entries.isEmpty {
+            provider.reconcile(text, saved: stored)
             if stored.entries.contains(where: { $0.kind.hasPrefix("block:") && $0.presentation.collapsed }) {
                 refreshViewport(changed: NSRange(location: 0, length: text.utf16.count))
             } else { refreshViewport() }

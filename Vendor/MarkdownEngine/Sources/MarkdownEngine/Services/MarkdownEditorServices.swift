@@ -88,6 +88,7 @@ public protocol EmbeddedImageProvider: Sendable {
     func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize?
     func appearance(for link: MarkdownLinkEvent, visible: Bool) -> MarkdownObjectAppearance?
     func presentation(for region: MarkdownRegion) -> MarkdownRegionPresentation?
+    var hasBlockPresentation: Bool { get }
 }
 
 public extension EmbeddedImageProvider {
@@ -95,6 +96,7 @@ public extension EmbeddedImageProvider {
     func retainedImageSize(for link: MarkdownLinkEvent) -> NSSize? { nil }
     func appearance(for link: MarkdownLinkEvent, visible: Bool) -> MarkdownObjectAppearance? { nil }
     func presentation(for region: MarkdownRegion) -> MarkdownRegionPresentation? { nil }
+    var hasBlockPresentation: Bool { false }
 }
 
 /// What the engine asks an `EmbeddedImageProvider` for.

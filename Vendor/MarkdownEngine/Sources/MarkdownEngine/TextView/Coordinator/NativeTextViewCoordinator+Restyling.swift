@@ -314,6 +314,7 @@ extension NativeTextViewCoordinator {
         var blockLatexIdx: [(index: Int, token: MarkdownToken)] = []
         var imageEmbedIdx: [(index: Int, token: MarkdownToken)] = []
         var imageLinkIdx: [(index: Int, token: MarkdownToken)] = []
+        var linkIdx: [(index: Int, token: MarkdownToken)] = []
         var tableIdx: [(index: Int, token: MarkdownToken)] = []
 
         codeTokens.reserveCapacity(tokens.count / 2)
@@ -341,6 +342,8 @@ extension NativeTextViewCoordinator {
                 imageEmbedIdx.append((index, token))
             case .imageLink:
                 imageLinkIdx.append((index, token))
+            case .link:
+                linkIdx.append((index, token))
             case .table:
                 tableTokens.append(token)
                 tableIdx.append((index, token))
@@ -367,7 +370,7 @@ extension NativeTextViewCoordinator {
             codeBlockTokensWithIndices: codeBlockTokensWithIndices,
             classified: MarkdownStyler.ClassifiedStyleTokens(
                 inlineLatex: inlineLatexIdx, blockLatex: blockLatexIdx,
-                imageEmbed: imageEmbedIdx, imageLink: imageLinkIdx,
+                imageEmbed: imageEmbedIdx, imageLink: imageLinkIdx, link: linkIdx,
                 table: tableIdx, code: codeTokens),
             version: parsedDocumentVersion
         )

@@ -70,7 +70,8 @@ final class VaultVisibleImages: EmbeddedImageProvider, @unchecked Sendable {
     @MainActor func resume() { lock.withLock { closed = false } }
     var defaultSize: AttachmentDisplayMode { lock.withLock { defaultMode } }
     var catalog: PresentationCatalog { lock.withLock { ledger.catalog } }
-    var hasOverrides: Bool { !catalog.entries.isEmpty }
+    var hasOverrides: Bool { lock.withLock { ledger.hasOverrides } }
+    var hasBlockPresentation: Bool { lock.withLock { ledger.hasBlockPresentation } }
 
     func setDefault(_ mode: AttachmentDisplayMode) { lock.withLock { defaultMode = mode } }
     func style(_ link: MarkdownLinkEvent) -> AttachmentPresentation? { lock.withLock { ledger.presentation(for: link.presentationReference) } }

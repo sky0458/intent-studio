@@ -29,6 +29,7 @@ extension MarkdownStyler {
         let blockLatex: [IndexedToken]
         let imageEmbed: [IndexedToken]
         let imageLink: [IndexedToken]
+        let link: [IndexedToken]
         let table: [IndexedToken]
         let code: [MarkdownToken]   // codeBlock + inlineCode, for isInsideCodeBlock checks
     }
@@ -66,6 +67,7 @@ extension MarkdownStyler {
             return range.location < bounds.hi && NSMaxRange(range) > bounds.lo
         }
         var imageLinkIndexed: [IndexedToken] { classified?.imageLink ?? Self.indexed(tokens, .imageLink) }
+        var linkIndexed: [IndexedToken] { classified?.link ?? Self.indexed(tokens, .link) }
         var tableIndexed: [IndexedToken] { classified?.table ?? Self.indexed(tokens, .table) }
 
         static func indexed(_ tokens: [MarkdownToken], _ kind: MarkdownTokenKind) -> [IndexedToken] {
@@ -246,7 +248,10 @@ enum MarkdownStyler {
         result += styleStandardObjects(ctx)
         let imgMs = Double(DispatchTime.now().uptimeNanoseconds - imgT0) / 1_000_000
         result += styleTables(ctx)
-        if configuration.interactiveObjects {
+        // The normal editing path has no folded/toggled rich blocks. Regions
+        // are resolved by native hit testing on demand, not attributed on
+        // every caret move. Only opted-in block presentation enters this pass.
+        if configuration.interactiveObjects, configuration.services.images.hasBlockPresentation {
             result += styleStandardRegions(source: ctx.nsText,
                 blocks: precomputedBlocks ?? BlockParser.parse(text, registry: .standard), context: ctx)
         }

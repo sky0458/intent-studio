@@ -73,9 +73,9 @@ extension AttachmentInteraction {
         }
     }
 
-    private func configureRegion(_ block: MarkdownRegion, in view: NSTextView, collapsed: Bool? = nil,
+    private func configureRegion(_ target: MarkdownRegion, in view: NSTextView, collapsed: Bool? = nil,
                                  numbers: Bool? = nil, wrap: Bool? = nil) {
-        guard current, !view.hasMarkedText() else { return }
+        guard current, !view.hasMarkedText(), let block = currentRegion(target, in: view) else { return }
         provider.reconcile(view.string)
         let old = provider.style(block)
         let final = AttachmentPresentation(.card, collapsed: collapsed ?? old?.collapsed ?? false,

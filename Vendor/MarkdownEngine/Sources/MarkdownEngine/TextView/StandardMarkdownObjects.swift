@@ -346,15 +346,18 @@ extension NativeTextView {
             }
             return true
         }
-        if let region = blockAtPoint(point), let box = blockBox(region), box.intersects(visibleRect),
-           let actions = standardHost?.objects?.blockToolbar?(region, self), !actions.isEmpty {
-            if objects.toolbarRegion != region || objects.toolbar == nil {
+        if let region = blockAtPoint(point) {
+            if objects.toolbarRegion == region, objects.toolbar != nil {
+                objects.hide?.cancel(); objects.hide = nil
+                return false
+            }
+            if let box = blockBox(region), box.intersects(visibleRect),
+               let actions = standardHost?.objects?.blockToolbar?(region, self), !actions.isEmpty {
                 objects.hovered = nil
                 showStandardToolbar(actions, near: box)
                 objects.toolbarRegion = region
+                return false
             }
-            objects.hide?.cancel(); objects.hide = nil
-            return false
         }
         scheduleObjectHide()
         return false
@@ -437,17 +440,30 @@ extension NativeTextView {
     }
 
     func blockAtPoint(_ viewPoint: NSPoint) -> MarkdownRegion? {
-        guard objectInteractionAvailable else { return nil }
-        guard let store = textStorage else { return nil }
-        let offset = characterIndexForInsertion(at: viewPoint)
-        guard offset >= 0, offset < store.length else { return nil }
-        return store.attribute(.standardRegion, at: offset, effectiveRange: nil) as? MarkdownRegion
+        guard objectInteractionAvailable, visibleRect.contains(viewPoint) else { return nil }
+        return currentRichBlock(at: characterIndexForInsertion(at: viewPoint))
     }
 
     private func blockAtSelection() -> MarkdownRegion? {
-        let index = selectedRange().location
-        guard let store = textStorage, index >= 0, index < store.length else { return nil }
-        return store.attribute(.standardRegion, at: index, effectiveRange: nil) as? MarkdownRegion
+        currentRichBlock(at: selectedRange().location)
+    }
+
+    private func currentRichBlock(at offset: Int) -> MarkdownRegion? {
+        guard let store = textStorage, offset >= 0, offset < store.length,
+              store.attribute(.standardFold, at: offset, effectiveRange: nil) as? Int != 2,
+              let coordinator = delegate as? NativeTextViewCoordinator else { return nil }
+        let source = store.string
+        let blocks = coordinator.parsedDocument(for: source).blocks
+        var lo = 0, hi = blocks.count
+        while lo < hi {
+            let middle = lo + (hi - lo) / 2
+            if NSMaxRange(blocks[middle].range) <= offset { lo = middle + 1 } else { hi = middle }
+        }
+        guard blocks.indices.contains(lo), NSLocationInRange(offset, blocks[lo].range),
+              [.heading, .fencedCode, .table, .blockquote].contains(blocks[lo].kind) else { return nil }
+        // Paint and hover only need the current region. A structural action
+        // resolves the complete section extent against current source on demand.
+        return MarkdownRegion.regions(in: source as NSString, blocks: [blocks[lo]]).first
     }
 
     private func blockBox(_ region: MarkdownRegion) -> NSRect? {

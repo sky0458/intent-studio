@@ -75,7 +75,6 @@ public struct MarkdownRegionPresentation: Equatable, Sendable {
 }
 
 extension NSAttributedString.Key {
-    static let standardRegion = NSAttributedString.Key("MarkdownEngine.StandardRegion")
     static let standardFold = NSAttributedString.Key("MarkdownEngine.StandardFold")
 }
 
@@ -98,10 +97,6 @@ extension MarkdownStyler {
                 if folded.length > 0, context.scopedRangesContain(folded) { concealed.append(folded) }
             }
             guard context.scopedRangesContain(region.range), !concealed.contains(where: { NSLocationInRange(head.location, $0) }) else { continue }
-            result.append((region.range, [.standardRegion: region]))
-            if region.kind == .table, region.header.length > 0 {
-                result.append((region.header, [.standardRegion: region]))
-            }
             if view?.collapsed == true, head.length > 0 {
                 result.append((head, [.foregroundColor: theme.mutedText, .standardFold: 1]))
             }

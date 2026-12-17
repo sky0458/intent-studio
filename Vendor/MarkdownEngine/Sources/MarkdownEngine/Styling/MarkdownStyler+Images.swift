@@ -174,7 +174,7 @@ extension MarkdownStyler {
     static func styleStandardObjects(_ ctx: StylingContext) -> [StyledRange] {
         guard ctx.configuration.interactiveObjects else { return [] }
         var result: [StyledRange] = []
-        for token in ctx.tokens where token.kind == .link && ctx.scopedRangesContain(token.range) {
+        for (_, token) in ctx.scoped(ctx.linkIndexed) {
             guard let link = StandardMarkdownInspection.link(token, source: ctx.nsText),
                   !(ctx.configuration.interactiveSourceOffset.map { NSLocationInRange($0, token.range) } ?? false) else { continue }
             result.append((token.range, [.standardObject: link]))
