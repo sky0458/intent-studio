@@ -312,7 +312,7 @@ extension NativeTextViewCoordinator {
                 guard now != was || (now && refreshVisible) else { return nil }
                 return ns.paragraphRange(for: token.range)
             }
-            if refreshVisible, self.configuration.interactiveObjects,
+            if refreshVisible, self.configuration.interactiveObjects, self.configuration.services.images.hasBlockPresentation,
                parsedDocument(for: source).tokens.contains(where: { $0.kind == .codeBlock && NSIntersectionRange($0.range, next).length > 0 }) {
                 ranges.append(next)
             }

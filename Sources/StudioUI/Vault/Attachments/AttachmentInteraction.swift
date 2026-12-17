@@ -1,6 +1,6 @@
 import AppKit
 import MarkdownEngine
-import Observation
+import Combine
 import StudioCore
 
 extension MarkdownLinkEvent {
@@ -21,7 +21,7 @@ struct AttachmentPreviewRequest: Identifiable {
     let start: Int
 }
 
-@MainActor @Observable final class AttachmentInteraction: NSObject, NSDraggingSource {
+@MainActor final class AttachmentInteraction: NSObject, ObservableObject, NSDraggingSource {
     let provider: VaultVisibleImages
     let vault: VaultStore
     let demand: VaultDemand
@@ -37,7 +37,7 @@ struct AttachmentPreviewRequest: Identifiable {
     private var resizeStart: AttachmentPresentation??
     private var dragging: (editor: NSTextView, links: [MarkdownLinkEvent], source: String)?
     private(set) var available = false
-    var preview: AttachmentPreviewRequest?
+    @Published var preview: AttachmentPreviewRequest?
 
     init(vault: VaultStore, demand: VaultDemand, part: VaultDocument, version: PromptVersion?,
          selection: UUID, session: VaultSession, defaultSize: AttachmentDisplayMode) {
@@ -51,6 +51,7 @@ struct AttachmentPreviewRequest: Identifiable {
     var canModify: Bool { current && version == nil && editor?.isEditable == true }
 
     func mount(_ editor: NSTextView) {
+        guard self.editor !== editor else { return }
         self.editor = editor
         provider.mount(editor)
     }
@@ -103,6 +104,7 @@ struct AttachmentPreviewRequest: Identifiable {
     }
 
     func updateDefault(_ mode: AttachmentDisplayMode) {
+        guard provider.defaultSize != mode else { return }
         provider.setDefault(mode)
         refreshViewport()
     }

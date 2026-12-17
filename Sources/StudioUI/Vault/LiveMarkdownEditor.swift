@@ -60,13 +60,16 @@ private struct AttachmentEditorSurface: View {
     let selection: UUID
     let id: String
     let session: VaultSession
-    @State private var interactions: AttachmentInteraction
+    // A StateObject's initializer is lazy, but the provider exists synchronously
+    // when the native editor mounts. Do not create an NSCache on each view value
+    // or race the first visible-image layout against a SwiftUI task.
+    @StateObject private var interactions: AttachmentInteraction
     @AppStorage("IntentStudio.ImageDefaultSize") private var imageDefault = AttachmentDisplayMode.medium.rawValue
 
     init(part: VaultDocument, history: PromptReading?, selection: UUID, id: String,
          vault: VaultStore, demand: VaultDemand, session: VaultSession) {
         self.part = part; self.history = history; self.selection = selection; self.id = id; self.session = session
-        _interactions = State(initialValue: AttachmentInteraction(vault: vault, demand: demand, part: part,
+        _interactions = StateObject(wrappedValue: AttachmentInteraction(vault: vault, demand: demand, part: part,
             version: history?.version, selection: selection, session: session, defaultSize: .medium))
     }
 
@@ -82,8 +85,8 @@ private struct AttachmentEditorSurface: View {
             .onChange(of: imageDefault) { _, choice in
                 interactions.updateDefault(AttachmentDisplayMode(rawValue: choice) ?? .medium)
             }
-            .onChange(of: buffer.text) { _, text in
-                if saved == nil { interactions.changed(text) }
+            .onChange(of: buffer.revision) { _, _ in
+                if saved == nil { interactions.changed(session.buffer(part).text) }
             }
             .onDisappear { interactions.stop() }
             .sheet(item: $interactions.preview) { request in

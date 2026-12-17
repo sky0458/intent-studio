@@ -57,3 +57,25 @@ import Testing
     board.setString(UUID().uuidString, forType: AttachmentClipboard.privateType)
     #expect(AttachmentClipboard.recognized(on: board) == nil)
 }
+
+@MainActor
+@Test func displayObserversUseAScalarRevisionThatIgnoresCaretOnlyUpdates() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "v41-revision-test-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = VaultSession(root: root, preferences: false)
+    let store = try #require(model.store)
+    let project = try store.createProject("修订号")
+    let demand = try store.createDemand("测试", in: project.name)
+    try model.select(demand)
+    let base = model.buffer(.requirement).revision
+    model.setCaret(NSRange(location: 1, length: 0), in: .requirement)
+    #expect(model.buffer(.requirement).revision == base)
+    model.edit("本地 Markdown 与 e\u{301} 👩‍💻", in: .requirement)
+    let edited = model.buffer(.requirement)
+    #expect(edited.revision == base &+ 1)
+    model.edit(edited.text, in: .requirement)
+    try model.flush()
+    #expect(model.buffer(.requirement).revision == edited.revision)
+    #expect(try store.read(.requirement, of: demand).value.utf8.elementsEqual(edited.text.utf8))
+}

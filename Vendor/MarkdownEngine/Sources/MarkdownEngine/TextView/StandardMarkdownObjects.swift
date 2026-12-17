@@ -133,9 +133,8 @@ extension NativeTextView {
               let start = content.location(content.documentRange.location, offsetBy: link.range.location),
               let end = content.location(start, offsetBy: link.range.length),
               let range = NSTextRange(location: start, end: end) else { return nil }
-        let visible = standardVisibleSourceRange()
         if manager.textLayoutFragment(for: start)?.state != .layoutAvailable,
-           let visible, NSIntersectionRange(visible, link.range).length > 0 {
+           let visible = standardVisibleSourceRange(), NSIntersectionRange(visible, link.range).length > 0 {
             manager.ensureLayout(for: range)
         }
         if preferPhoto, let fragment = manager.textLayoutFragment(for: start) as? MarkdownTextLayoutFragment,
@@ -185,7 +184,8 @@ extension NativeTextView {
     }
 
     func updateObjectOverlay() {
-        if !objectInteractionAvailable { return }
+        guard !objects.selected.isEmpty || objects.outline != nil || objects.toolbar != nil,
+              objectInteractionAvailable else { return }
         let viewport = visibleRect
         if objects.selected.isEmpty {
             objects.outline?.removeFromSuperview()

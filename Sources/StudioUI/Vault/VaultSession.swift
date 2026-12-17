@@ -24,6 +24,7 @@ struct PromptReading: Identifiable {
 }
 
 struct EditorBuffer {
+    var revision: UInt64 = 0
     var baseline: VaultText?
     var text = ""
     var dirty = false
@@ -242,6 +243,7 @@ public final class VaultSession {
         guard demand != nil, importing != part,
               var current = storedBuffer(part), !current.text.utf8.elementsEqual(value.utf8) else { return }
         current.text = value
+        current.revision &+= 1
         current.nativeEdit = nil
         current.dirty = true
         storeBuffer(current, in: part)
@@ -326,6 +328,7 @@ public final class VaultSession {
         var current = storedBuffer(part) ?? EditorBuffer()
         current.baseline = data
         current.nativeEdit = nil
+        if !current.text.utf8.elementsEqual(data.value.utf8) { current.revision &+= 1 }
         current.text = data.value
         current.dirty = false
         let location = max(0, min(selection.location, data.value.utf16.count))
