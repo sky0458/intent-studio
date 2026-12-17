@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import MarkdownEngine
 import StudioCore
 import SwiftUI
 
@@ -30,7 +31,7 @@ struct EditorBuffer {
     var caretRequest = 0
     var hasCaret = false
     var renderRevision = 0
-    var recentAssets: [VaultAttachment] = []
+    var nativeEdit: MarkdownSourceEdit?
 }
 
 @MainActor @Observable
@@ -42,6 +43,7 @@ public final class VaultSession {
     private(set) var selectionID = UUID()
     private var documents: [VaultDocument: EditorBuffer] = [:]
     private(set) var focused: VaultDocument = .requirement
+    private var modes: [VaultDocument: VaultEditorMode] = [:]
     private(set) var layout = VaultLayoutPreferences()
     private(set) var versionRows: [PromptVersion] = []
     private(set) var preview: PromptReading?
@@ -70,6 +72,10 @@ public final class VaultSession {
 
     init(root: URL? = nil, defaults: UserDefaults?) {
         self.defaults = defaults
+        for part in VaultDocument.allCases {
+            modes[part] = defaults?.string(forKey: "intent-studio.editor.mode." + part.rawValue)
+                .flatMap(VaultEditorMode.init(rawValue:)) ?? .live
+        }
         if let data = defaults?.data(forKey: Self.layoutKey),
            let saved = try? JSONDecoder().decode(VaultLayoutPreferences.self, from: data) {
             layout = saved
@@ -91,6 +97,14 @@ public final class VaultSession {
     func perform(_ body: () throws -> Void) {
         errorDocument = nil
         do { try body() } catch { self.error = error.localizedDescription }
+    }
+
+    func editorMode(_ part: VaultDocument) -> VaultEditorMode { modes[part] ?? .live }
+
+    func setEditorMode(_ mode: VaultEditorMode, for part: VaultDocument) {
+        guard editorMode(part) != mode else { return }
+        modes[part] = mode
+        defaults?.set(mode.rawValue, forKey: "intent-studio.editor.mode." + part.rawValue)
     }
 
     func direction(_ value: EditorDirection) {
@@ -211,6 +225,7 @@ public final class VaultSession {
               var current = documents[part], !current.text.utf8.elementsEqual(value.utf8) else { return }
         current.text = value
         current.renderRevision += 1
+        current.nativeEdit = nil
         current.dirty = true
         documents[part] = current
         saveTasks[part]?.cancel()
@@ -226,6 +241,11 @@ public final class VaultSession {
         current.hasCaret = true
         current.caret = value
         documents[part] = current
+    }
+
+    func requestCaret(_ range: NSRange, in part: VaultDocument) {
+        setCaret(range, in: part)
+        documents[part]?.caretRequest += 1
     }
 
     func attachmentInsertion(in part: VaultDocument) -> NSRange {
@@ -273,14 +293,21 @@ public final class VaultSession {
     }
 
     func copyBuffer(_ part: VaultDocument) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(buffer(part).text, forType: .string)
+        copySource(buffer(part).text, to: .general)
+        notify("已复制\(part.title) Markdown 原文")
+    }
+
+    @discardableResult
+    func copySource(_ source: String, to pasteboard: NSPasteboard) -> Bool {
+        pasteboard.clearContents()
+        return pasteboard.setString(source, forType: .string)
     }
 
     private func apply(_ data: VaultText, to part: VaultDocument, selection: NSRange = NSRange(location: 0, length: 0)) {
         saveTasks.removeValue(forKey: part)?.cancel()
         var current = buffer(part)
         current.baseline = data
+        current.nativeEdit = nil
         if !current.text.utf8.elementsEqual(data.value.utf8) { current.renderRevision += 1 }
         current.text = data.value
         current.dirty = false
@@ -373,9 +400,7 @@ public final class VaultSession {
                 try store.paste(items, at: range, into: demand, document: part, expecting: shown)
             }.value
             guard self.store === store, selectionID == captured else { return }
-            apply(value.body, to: part, selection: NSRange(location: value.caret, length: 0))
-            if value.insertedLinks > 0 { documents[part]?.hasCaret = true }
-            markRecent(value.assets, in: part)
+            applyAttachment(value, previous: shown, to: part)
             loadAttachments()
             notify(value.insertedLinks == 0 ? "已复用附件；\(part.title)已有相同链接" : "已在\(part.title)插入 \(value.insertedLinks) 个附件链接")
         } catch {
@@ -384,12 +409,12 @@ public final class VaultSession {
         }
     }
 
-    private func markRecent(_ files: [VaultAttachment], in part: VaultDocument) {
-        guard !files.isEmpty, var current = documents[part] else { return }
-        current.recentAssets = Array((files.filter { $0.group == .images } + files.filter { $0.group != .images }).prefix(12))
-        // Even reusing an existing link brings its thumbnail to the front again.
-        current.renderRevision += 1
-        documents[part] = current
+    private func applyAttachment(_ result: VaultPaste, previous: VaultText, to part: VaultDocument) {
+        guard result.insertedLinks > 0 else { return }
+        apply(result.body, to: part, selection: NSRange(location: result.caret, length: 0))
+        documents[part]?.hasCaret = true
+        documents[part]?.nativeEdit = MarkdownSourceEdit(expected: previous.value,
+            mutation: MarkdownTextMutation(range: result.editRange, replacement: result.insertion))
     }
 
     func chooseLibrary() {
@@ -447,13 +472,28 @@ public final class VaultSession {
         do {
             let inserted = try store.link(file, at: attachmentInsertion(in: part).location,
                                           to: part, of: demand, expecting: previous)
-            apply(inserted.body, to: part, selection: NSRange(location: inserted.caret, length: 0))
-            if inserted.insertedLinks > 0 { documents[part]?.hasCaret = true }
-            markRecent(inserted.assets, in: part)
+            applyAttachment(inserted, previous: previous, to: part)
             notify(inserted.insertedLinks > 0 ? "已将原件链接插入\(part.title)" : "\(part.title)已有此链接")
         } catch {
             errorDocument = part
             throw error
+        }
+    }
+
+    func openMarkdown(_ reference: MarkdownReference, selection: UUID) {
+        guard selection == selectionID, let demand, let store, progress == nil else { return }
+        perform {
+            let url = try store.revealMarkdownAsset(reference, demand: demand)
+            // Launch is always a separate explicit user action, never a render
+            // or automatic URL callback. Refuse executable/application types.
+            let ext = url.pathExtension.lowercased()
+            guard !["app", "command", "sh", "zsh", "bash", "pkg", "dmg", "workflow",
+                     "terminal", "url", "webloc", "desktop", "exe", "lnk", "html", "htm", "svg",
+                     "js", "mjs", "scpt", "applescript", "jar", "mobileconfig"].contains(ext),
+                  (try url.resourceValues(forKeys: [.isExecutableKey])).isExecutable != true else {
+                throw VaultError.unsupported("不直接打开可执行附件，请在 Finder 检查原件")
+            }
+            if !NSWorkspace.shared.open(url) { throw VaultError.unsupported("没有可用的应用打开此文件") }
         }
     }
 
@@ -463,7 +503,7 @@ public final class VaultSession {
     }
 
     private func ensureIdle() throws {
-        guard progress == nil else { throw VaultError.invalid("正文附件正在落盘，请稍后再切换。") }
+        guard progress == nil else { throw VaultError.invalid("附件正在落盘，请稍后再切换。") }
     }
 
     func reveal(_ url: URL?) {

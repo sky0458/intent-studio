@@ -1,4 +1,5 @@
 import AppKit
+import MarkdownEngine
 import StudioCore
 import SwiftUI
 import Testing
@@ -175,7 +176,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     window.contentView = host
     host.frame = bounds
     host.layoutSubtreeIfNeeded()
-    let originalViews = descendants(host, of: VaultNativeTextView.self)
+    let originalViews = descendants(host, of: NSTextView.self).filter { $0.accessibilityIdentifier().hasPrefix("vault-editor-") == true }
     #expect(originalViews.count == 2)
     let req = try #require(originalViews.first { $0.accessibilityIdentifier() == "vault-editor-需求正文" })
     let prompt = try #require(originalViews.first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
@@ -183,15 +184,12 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     #expect(window.makeFirstResponder(prompt))
     prompt.setSelectedRange(proof)
     let scroll = try #require(prompt.enclosingScrollView)
-    if let container = prompt.textContainer { prompt.layoutManager?.ensureLayout(for: container) }
+    if let layout = prompt.textLayoutManager { layout.ensureLayout(for: layout.documentRange) }
     scroll.contentView.scroll(to: NSPoint(x: 0, y: 550))
     scroll.reflectScrolledClipView(scroll.contentView)
     func topLogicalLine() -> Int {
-        guard let layout = prompt.layoutManager, let box = prompt.textContainer else { return -1 }
-        let origin = prompt.textContainerOrigin
-        let glyph = layout.glyphIndex(for: NSPoint(x: 1, y: max(0, scroll.contentView.bounds.minY - origin.y)),
-                                      in: box, fractionOfDistanceThroughGlyph: nil)
-        return (prompt.string as NSString).lineRange(for: NSRange(location: layout.characterIndexForGlyph(at: glyph), length: 0)).location
+        guard let source = MarkdownEditorAccess.firstVisibleSourceOffset(in: prompt) else { return -1 }
+        return (prompt.string as NSString).lineRange(for: NSRange(location: source, length: 0)).location
     }
     let oldLine = topLogicalLine()
     #expect(scroll.contentView.bounds.minY > 200 && oldLine > 0)
@@ -204,7 +202,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     host.layoutSubtreeIfNeeded()
     try await Task.sleep(for: .milliseconds(80))
     host.layoutSubtreeIfNeeded()
-    let moved = descendants(host, of: VaultNativeTextView.self)
+    let moved = descendants(host, of: NSTextView.self).filter { $0.accessibilityIdentifier().hasPrefix("vault-editor-") == true }
     #expect(moved.contains { $0 === req } && moved.contains { $0 === prompt })
     #expect(window.firstResponder === prompt)
     #expect(prompt.selectedRange() == proof)
@@ -255,11 +253,11 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     window.contentView = host
     host.frame = bounds
     host.layoutSubtreeIfNeeded()
-    let editors = descendants(host, of: VaultNativeTextView.self)
+    let editors = descendants(host, of: NSTextView.self).filter { $0.accessibilityIdentifier().hasPrefix("vault-editor-") == true }
     let body = try #require(editors.first { $0.accessibilityIdentifier() == "vault-editor-需求正文" })
     let prompt = try #require(editors.first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
     let target = try #require(descendants(host, of: MaterialPasteView.self).first)
-    #expect(prompt.pasteFiles != nil)
+    #expect(prompt.textLayoutManager != nil && body.textLayoutManager != nil)
 
     // No real caret yet: imported image appends instead of quietly appearing at offset zero.
     #expect(model.attachmentInsertion(in: .requirement).location == (begin + end).utf16.count)
@@ -418,7 +416,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     window.contentView = host
     host.frame = bounds
     host.layoutSubtreeIfNeeded()
-    let views = descendants(host, of: VaultNativeTextView.self)
+    let views = descendants(host, of: NSTextView.self).filter { $0.accessibilityIdentifier().hasPrefix("vault-editor-") == true }
     let body = try #require(views.first { $0.accessibilityIdentifier() == "vault-editor-需求正文" })
     let prompt = try #require(views.first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
     let board = NSPasteboard(name: .init("IntentStudio.NativeMedia." + UUID().uuidString))
@@ -428,7 +426,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     body.setSelectedRange(NSRange(location: "# 正文开头\n".utf16.count, length: 0))
     board.declareTypes([.png], owner: nil)
     board.setData(png, forType: .png)
-    #expect(body.pasteAttachments(from: board))
+    #expect(MarkdownEditorAccess.routeAttachmentPaste(board, to: body))
     for _ in 0..<120 where model.progress != nil { try await Task.sleep(for: .milliseconds(15)) }
     #expect(model.progress == nil)
 
@@ -436,7 +434,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     prompt.setSelectedRange(NSRange(location: "## Prompt 开头\n".utf16.count, length: 0))
     board.clearContents()
     board.writeObjects([jpeg as NSURL, paper as NSURL])
-    #expect(prompt.pasteAttachments(from: board))
+    #expect(MarkdownEditorAccess.routeAttachmentPaste(board, to: prompt))
     for _ in 0..<120 where model.progress != nil { try await Task.sleep(for: .milliseconds(15)) }
     #expect(model.progress == nil && model.error == nil)
     let bodyBytes = try Data(contentsOf: store.demandURL(demand, file: .requirement))
@@ -449,8 +447,14 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     #expect(promptText.contains("[说明 文件 (已确认).txt](") && promptText.contains("**保留 Prompt 末尾**"))
 
     func displayed(_ root: NSView, width: Int, height: Int) -> Bool {
-        descendants(root, of: VaultPixelThumbnail.PixelView.self).contains {
-            $0.decoded?.width == width && $0.decoded?.height == height && $0.image != nil
+        descendants(root, of: NSTextView.self).contains { editor in
+            guard editor.textLayoutManager != nil else { return false }
+            return StandardMarkdownInspection(editor.string).links.contains { ref in
+                guard ref.image, let bitmap = MarkdownEditorAccess.visibleImage(in: editor, at: ref.range.location) else { return false }
+                var rect = NSRect(origin: .zero, size: bitmap.size)
+                guard let decoded = bitmap.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return false }
+                return decoded.width == width && decoded.height == height
+            }
         }
     }
     for _ in 0..<100 {
@@ -480,7 +484,7 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
 
     try model.showVersion(version)
     let reading = try #require(model.preview)
-    let historical = NSHostingView(rootView: HistoryMarkdownPane(reading: reading).environment(model).frame(width: 360, height: 310))
+    let historical = NSHostingView(rootView: LiveMarkdownEditor(part: .prompt, history: reading).environment(model).frame(width: 360, height: 310))
     historical.frame = bounds
     window.contentView = historical
     for _ in 0..<100 {
@@ -505,7 +509,178 @@ private func descendants<T: NSView>(_ root: NSView, of type: T.Type) -> [T] {
     let imported = try store.paste([.file(sample)], at: NSRange(location: before.value.utf16.count, length: 0), into: demand, expecting: before)
     let file = try #require(imported.assets.first)
     let source = "~~~markdown\n\(file.markdown)\n~~~\n\n[远程链接](https://example.invalid/document.txt)"
-    let result = await RenderedMarkdown.make(source, recent: [file], store: store, demand: demand)
-    let render = try #require(result)
-    #expect(render.shelf.isEmpty && render.local.isEmpty)
+    let parsed = StandardMarkdownInspection(source)
+    #expect(parsed.links.count == 1)
+    #expect(parsed.links.first?.href == "https://example.invalid/document.txt")
+    #expect(parsed.links.allSatisfy { $0.href != file.markdownHref })
+    let media = VaultVisibleImages(vault: store, demand: demand)
+    let link = try #require(parsed.links.first)
+    #expect(media.image(for: EmbeddedImageRequest(name: link.href, standardLink: link)) == nil)
+}
+
+@MainActor
+@Test func v4SameTextKit2SessionPreservesSourceUndoAndSelectionInThreeModes() async throws {
+    let temp = FileManager.default.temporaryDirectory.appending(path: "intent-v4-modes-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: temp) }
+    try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+    let model = VaultSession(root: temp, preferences: false)
+    let store = try #require(model.store)
+    let project = try store.createProject("编辑")
+    let demand = try store.createDemand("原文", in: project.name)
+    let text = "## 标题\r\n\r\n**带组合字符 e\u{301}👨‍👩‍👦**\r\n\r\n 未闭合 **"
+    _ = try store.save(text, to: .prompt, of: demand, expecting: store.read(.prompt, of: demand))
+    try model.select(demand)
+    _ = NSApplication.shared
+    let bounds = NSRect(x: 0, y: 0, width: 1020, height: 665)
+    let window = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let host = NSHostingView(rootView: VaultWindow(session: model))
+    window.contentView = host
+    host.frame = bounds
+    host.layoutSubtreeIfNeeded()
+    let editor = try #require(descendants(host, of: NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
+    let manager = try #require(editor.textLayoutManager)
+    let backing = try #require(editor.textStorage)
+    #expect(window.makeFirstResponder(editor))
+    let cursor = NSRange(location: text.utf16.count, length: 0)
+    editor.setSelectedRange(cursor)
+    let tokenRange = NSRange(location: 0, length: 2)
+    let inactive = (backing.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize
+    editor.setSelectedRange(tokenRange)
+    try await Task.sleep(for: .milliseconds(35))
+    let active = (backing.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize
+    #expect(active ?? 0 >= inactive ?? 0)
+    editor.setSelectedRange(cursor)
+    for mode in [VaultEditorMode.source, .reading, .live] {
+        model.setEditorMode(mode, for: .prompt)
+        host.rootView = VaultWindow(session: model)
+        try await Task.sleep(for: .milliseconds(35))
+        host.layoutSubtreeIfNeeded()
+        #expect(editor.textLayoutManager === manager && editor.textStorage === backing)
+        #expect(editor.string.utf8.elementsEqual(text.utf8))
+        #expect(editor.selectedRange() == cursor)
+        #expect(editor.isEditable == (mode != .reading))
+    }
+    #expect(editor.undoManager?.canUndo == false && !model.buffer(.prompt).dirty)
+    #expect(try store.promptVersions(of: demand).isEmpty)
+    #expect(try Data(contentsOf: store.demandURL(demand, file: .prompt)) == Data(text.utf8))
+    editor.insertText("新🧪", replacementRange: cursor)
+    editor.breakUndoCoalescing()
+    try await Task.sleep(for: .milliseconds(35))
+    #expect(model.buffer(.prompt).text == text + "新🧪")
+    let oldManager = try #require(editor.undoManager)
+    model.setEditorMode(.source, for: .prompt)
+    host.rootView = VaultWindow(session: model)
+    try await Task.sleep(for: .milliseconds(35))
+    #expect(editor.undoManager === oldManager && oldManager.canUndo)
+    oldManager.undo()
+    #expect(editor.string.utf8.elementsEqual(text.utf8))
+    #expect(model.buffer(.prompt).text.utf8.elementsEqual(text.utf8))
+    try model.flush()
+    #expect(try Data(contentsOf: store.demandURL(demand, file: .prompt)) == Data(text.utf8))
+}
+
+@MainActor
+@Test func v4NativeAttachmentUndoRedoKeepsSharedOriginalAndNeverCrossesDemand() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "intent-v4-attachment-undo-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let model = VaultSession(root: root, preferences: false)
+    let store = try #require(model.store)
+    let item = try store.createProject("共享")
+    let demand = try store.createDemand("一", in: item.name)
+    let other = try store.createDemand("二", in: item.name)
+    try model.select(demand)
+    let prior = try store.read(.requirement, of: demand).value
+    let file = root.appending(path: "原件 (共享) 资料.txt")
+    try Data("不能被撤销删除。".utf8).write(to: file)
+    _ = NSApplication.shared
+    let bounds = NSRect(x: 0, y: 0, width: 1020, height: 665)
+    let window = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let host = NSHostingView(rootView: VaultWindow(session: model))
+    window.contentView = host
+    host.frame = bounds
+    host.layoutSubtreeIfNeeded()
+    func bodyEditor() -> NSTextView? {
+        descendants(host, of: NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-需求正文" }
+    }
+    let body = try #require(bodyEditor())
+    #expect(window.makeFirstResponder(body))
+    body.setSelectedRange(NSRange(location: prior.utf16.count, length: 0))
+    let board = NSPasteboard(name: .init("Intent.V4.shared.\(UUID())"))
+    defer { board.clearContents() }
+    board.writeObjects([file as NSURL])
+    #expect(MarkdownEditorAccess.routeAttachmentPaste(board, to: body))
+    for _ in 0..<100 {
+        try await Task.sleep(for: .milliseconds(20))
+        host.layoutSubtreeIfNeeded()
+        if model.progress == nil && body.string.contains(file.lastPathComponent) { break }
+    }
+    let asset = try #require(store.attachments(in: item.name).first)
+    let imported = body.string
+    #expect(imported.contains(asset.markdown))
+    try model.linkFromProject(asset, to: .prompt, selection: model.selectionID)
+    try model.saveVersion()
+    let version = try #require(model.versionRows.first)
+    let originalSnapshot = try store.readPromptVersion(version, of: demand)
+    let bodyUndo = try #require(body.undoManager)
+    #expect(bodyUndo.canUndo)
+    bodyUndo.undo()
+    #expect(body.string == prior)
+    try model.flush()
+    #expect(try store.read(.requirement, of: demand).value == prior)
+    #expect(try store.read(.prompt, of: demand).value.contains(asset.markdown))
+    #expect(try store.attachments(in: item.name) == [asset])
+    #expect(try store.readPromptVersion(version, of: demand) == originalSnapshot)
+    bodyUndo.redo()
+    #expect(body.string == imported)
+    try model.select(other)
+    host.rootView = VaultWindow(session: model)
+    host.layoutSubtreeIfNeeded()
+    let otherEditor = try #require(bodyEditor())
+    #expect(otherEditor !== body && otherEditor.undoManager?.canUndo == false)
+    #expect(!otherEditor.string.contains(asset.markdown))
+}
+
+@MainActor
+@Test func v4MarkedTextIsProvisionalUntilAppKitCommits() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "intent-v4-ime-synthetic-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let model = VaultSession(root: root, preferences: false)
+    let store = try #require(model.store)
+    let project = try store.createProject("输入法")
+    let demand = try store.createDemand("组合", in: project.name)
+    try model.select(demand)
+    let source = "## 一行"
+    model.edit(source, in: .prompt)
+    try model.flush()
+    _ = NSApplication.shared
+    let rect = NSRect(x: 0, y: 0, width: 980, height: 620)
+    let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let host = NSHostingView(rootView: VaultWindow(session: model))
+    window.contentView = host
+    host.frame = rect
+    host.layoutSubtreeIfNeeded()
+    let view = try #require(descendants(host, of: NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-Prompt" })
+    #expect(window.makeFirstResponder(view))
+    view.setSelectedRange(NSRange(location: source.utf16.count, length: 0))
+    view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+    #expect(view.hasMarkedText())
+    #expect(model.buffer(.prompt).text == source && !model.buffer(.prompt).dirty)
+    model.setEditorMode(.source, for: .prompt)
+    try await Task.sleep(for: .milliseconds(20))
+    #expect(view.hasMarkedText())
+    view.insertText("你😀", replacementRange: view.markedRange())
+    view.unmarkText()
+    try await Task.sleep(for: .milliseconds(20))
+    #expect(!view.hasMarkedText() && view.string == source + "你😀")
+    #expect(model.buffer(.prompt).text == source + "你😀")
+    try model.flush()
+    #expect(try store.read(.prompt, of: demand).value == source + "你😀")
 }

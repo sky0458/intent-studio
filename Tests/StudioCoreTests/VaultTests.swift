@@ -1,4 +1,5 @@
 import CoreGraphics
+import MarkdownEngine
 import ImageIO
 import UniformTypeIdentifiers
 import Darwin
@@ -291,16 +292,15 @@ private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws ->
         ---
         """
         + "\n```swift\n![代码样例不请求](https://example.invalid/bad.png)\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
-    let result = VaultMarkdown(text)
-    #expect(result.blocks.contains { $0.kind == .heading(1) })
-    #expect(result.blocks.contains { $0.kind == .quote })
-    #expect(result.blocks.contains { $0.kind == .item(ordinal: 1, depth: 1) })
-    #expect(result.blocks.contains { $0.kind == .table(header: true) })
-    #expect(result.blocks.contains { $0.kind == .table(header: false) })
-    #expect(result.blocks.contains { $0.kind == .code("swift") })
-    #expect(result.blocks.contains { $0.kind == .divider })
-    #expect(result.references.count == 1 && result.references[0].label == "链接")
-    #expect(result.blocks.flatMap(\.spans).allSatisfy { $0.text.runs.allSatisfy { $0.link == nil && $0.imageURL == nil } })
+    let result = StandardMarkdownInspection(text)
+    #expect(result.blocks.contains(.heading(1)))
+    #expect(result.blocks.contains(.quote))
+    #expect(result.blocks.contains(.list))
+    #expect(result.blocks.contains(.table))
+    #expect(result.blocks.contains(.code("swift")))
+    #expect(result.blocks.contains(.divider))
+    #expect(result.links.count == 1 && result.links[0].label == "链接")
+    #expect(result.links.allSatisfy { !$0.image && !$0.href.contains("tracker.png") && !$0.href.contains("bad.png") })
 }
 
 @Test func actualPNGAndJPEGDecodeAfterResourceVaultMoveFromBothEditorsAndPromptHistory() throws {
@@ -331,7 +331,7 @@ private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws ->
         (try new.readPromptVersion(version, of: f.item).value, "来自 提示词 (图片) %5C.jpg", 27, 19)
     ]
     for (markdown, name, width, height) in results {
-        let references = VaultMarkdown(markdown).references
+        let references = standardReferences(in: markdown)
         let image = try #require(references.first { $0.image })
         let media = try new.markdownAsset(image, demand: f.item)
         #expect(media.attachment.filename == name)
@@ -345,7 +345,7 @@ private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws ->
     }
     #expect(try Data(contentsOf: new.demandURL(f.item, file: .requirement)) == originalBody)
     _ = try new.setAttachmentDirectory("新资料", for: f.project.id)
-    let previous = try #require(VaultMarkdown(body.body.value).references.first { $0.image })
+    let previous = try #require(standardReferences(in: body.body.value).first { $0.image })
     #expect(try new.markdownAsset(previous, demand: f.item).thumbnail?.width == 32)
 }
 
@@ -354,7 +354,7 @@ private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws ->
     let bad = f.parent.appending(path: "坏图片.png")
     try Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] + Array(repeating: 0, count: 40)).write(to: bad)
     let result = try f.paste([.file(bad)])
-    let ref = try #require(VaultMarkdown(result.body.value).references.first)
+    let ref = try #require(standardReferences(in: result.body.value).first)
     #expect(try f.store.markdownAsset(ref, demand: f.item).thumbnail == nil)
     let originals = try f.store.attachmentURL(result.assets[0], project: f.project.id).deletingLastPathComponent()
     let external = f.parent.appending(path: "越界真实图.png")
@@ -371,4 +371,9 @@ private func sampleBitmap(_ type: UTType, _ width: Int, _ height: Int) throws ->
         #expect(throws: Error.self) { try f.store.revealMarkdownAsset(denied, demand: f.item) }
     }
     #expect(try f.store.read(.requirement, of: f.item) == result.body)
+}
+
+
+private func standardReferences(in source: String) -> [MarkdownReference] {
+    StandardMarkdownInspection(source).links.map { MarkdownReference(href: $0.href, label: $0.label, image: $0.image) }
 }

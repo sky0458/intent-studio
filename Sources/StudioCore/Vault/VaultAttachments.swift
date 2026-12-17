@@ -32,6 +32,8 @@ public struct VaultPaste: Sendable {
     public let assets: [VaultAttachment]
     public let insertedLinks: Int
     public let caret: Int
+    public let editRange: NSRange
+    public let insertion: String
 }
 
 extension VaultStore {
@@ -147,7 +149,7 @@ extension VaultStore {
         }
         let fresh = assets.filter { !original.contains($0.markdown) }
         guard !fresh.isEmpty else {
-            return VaultPaste(body: actual, assets: assets, insertedLinks: 0, caret: selection.location + selection.length)
+            return VaultPaste(body: actual, assets: assets, insertedLinks: 0, caret: NSMaxRange(selection), editRange: selection, insertion: "")
         }
         let prefix = String(original[..<range.lowerBound])
         let suffix = String(original[range.upperBound...])
@@ -155,7 +157,8 @@ extension VaultStore {
         let after = suffix.hasPrefix("\n") ? "" : "\n"
         let insertion = before + fresh.map(\.markdown).joined(separator: "\n") + after
         let result = try save(prefix + insertion + suffix, to: part, folder: folder, expecting: actual)
-        return VaultPaste(body: result, assets: assets, insertedLinks: fresh.count, caret: prefix.utf16.count + insertion.utf16.count)
+        return VaultPaste(body: result, assets: assets, insertedLinks: fresh.count, caret: prefix.utf16.count + insertion.utf16.count,
+                          editRange: selection, insertion: insertion)
     }
 
     private enum Source { case file(FileHandle, CopyStamp), bytes(Data) }

@@ -16,6 +16,10 @@ app="$stage/Intent Studio.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/Studio.iconset" dist
 install -m 755 "$bin" "$app/Contents/MacOS/IntentStudio"
 install -m 644 Scripts/Info.plist "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources/ThirdParty/MarkdownEngine"
+for notice in LICENSE NOTICE UPSTREAM.md; do
+  install -m 644 "Vendor/MarkdownEngine/$notice" "$app/Contents/Resources/ThirdParty/MarkdownEngine/$notice"
+done
 plutil -lint "$app/Contents/Info.plist"
 xcrun --sdk macosx swift Scripts/Icon.swift "$stage/Studio.iconset"
 iconutil --convert icns --output "$app/Contents/Resources/Studio.icns" "$stage/Studio.iconset"

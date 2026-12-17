@@ -6,10 +6,12 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "IntentStudio", targets: ["IntentStudio"])],
     targets: [
+        .target(name: "MarkdownEngine", path: "Vendor/MarkdownEngine/Sources/MarkdownEngine"),
         .target(name: "StudioCore"),
-        .target(name: "StudioUI", dependencies: ["StudioCore"]),
+        .target(name: "StudioUI", dependencies: ["StudioCore", "MarkdownEngine"]),
         .executableTarget(name: "IntentStudio", dependencies: ["StudioUI"]),
-        .testTarget(name: "StudioCoreTests", dependencies: ["StudioCore"]),
-        .testTarget(name: "StudioUITests", dependencies: ["StudioUI"])
+        .testTarget(name: "MarkdownEngineTests", dependencies: ["MarkdownEngine"], path: "Vendor/MarkdownEngine/Tests/MarkdownEngineTests"),
+        .testTarget(name: "StudioCoreTests", dependencies: ["StudioCore", "MarkdownEngine"]),
+        .testTarget(name: "StudioUITests", dependencies: ["StudioUI", "MarkdownEngine"])
     ]
 )

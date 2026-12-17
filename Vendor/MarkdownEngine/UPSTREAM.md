@@ -1,0 +1,17 @@
+# SwiftMarkdownEngine provenance
+
+- Original: Luca Chen / <https://github.com/werk-42/swift-markdown-engine>.
+- Base revision: [8f1efce89033e202e1550a55fe9dd0a0066590d3](https://github.com/werk-42/swift-markdown-engine/commit/8f1efce89033e202e1550a55fe9dd0a0066590d3).
+- GitHub archive SHA-256: `999ca78f285fd5d6508cb0e45b435e5bd242d70d361369765e01eb72787dad94`.
+- Retained verbatim: `LICENSE` (Apache-2.0, includes Luca Chen attribution). The upstream snapshot does not include a standalone NOTICE. The local NOTICE is an attribution record. Notices ship inside the app bundle.
+- Scope: `Sources/MarkdownEngine` and `Tests/MarkdownEngineTests` only. The root SwiftPM manifest is **not** imported: its optional products resolve SwiftMath or contain highlight.js. No MarkdownKit, demos, LaTeX, or JavaScript highlighter.
+- The enclosing Swift 6 package compiles the source as a separate `MarkdownEngine` module and runs its tests as part of the existing checks. Upstream source changes are marked in the changed files and summarized below.
+
+## Intent Studio changes
+
+- Integrate only upstream core and its tests without remote SwiftPM dependencies.
+- Swift 6 concurrency: preserve the parser’s locks, synchronize shared bitmap-cache bookkeeping, isolate the native cursor and file-drop collection, and keep opt-in diagnostics per thread.
+
+- Add the standard-Markdown host policy (one source buffer, native mode and focus updates, protected IME, exact copy/paste, no private storage transforms or Writing Tools), TextKit 2 source anchors, and scoped safe media adapter callbacks.
+- Use native AppKit UI for source-safe file drop, image/link activation, Markdown formatting shortcuts, and code labels/copy. Shared async decoding and vault ownership remain in Intent Studio.
+- Port upstream AppKit test harnesses to Swift 6 without removing their assertions; group them with the original app checks and V4 native acceptance tests.

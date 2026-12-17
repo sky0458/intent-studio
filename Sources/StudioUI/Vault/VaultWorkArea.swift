@@ -129,8 +129,6 @@ private struct DividerHandle: View {
 private struct RequirementPane: View {
     @Environment(VaultSession.self) private var model
     @State private var compactMaterials = false
-    @State private var showPreview = false
-    @State private var focusRequest = 0
 
     var body: some View {
         GeometryReader { size in
@@ -149,16 +147,13 @@ private struct RequirementPane: View {
                         .popover(isPresented: $compactMaterials) {
                             materialTarget(selection: selection).frame(width: 285, height: 350)
                         }
-                    IconButton(showPreview ? "编辑正文 Markdown" : "预览正文 Markdown", showPreview ? "pencil" : "eye") {
-                        showPreview.toggle()
-                        if !showPreview { focusRequest += 1 }
-                    }
+                    EditorModeMenu(part: .requirement)
                     IconButton("导入文件到正文", "square.and.arrow.down") { model.chooseFiles() }
                         .keyboardShortcut("i").disabled(model.progress != nil)
                 }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
                 Divider()
                 HStack(spacing: 0) {
-                    VaultMarkdownPane(part: .requirement, preview: showPreview, focusRequest: focusRequest)
+                    LiveMarkdownEditor(part: .requirement)
                     if dockFits && model.dockOpen {
                         Divider()
                         materialTarget(selection: selection).frame(width: 193)
@@ -217,7 +212,15 @@ private struct OriginalMaterialsBoard: View {
                                 Label(file.filename, systemImage: file.group == .images ? "photo" : "doc")
                                     .lineLimit(2).railItem(highlighted == file.id)
                             }.buttonStyle(.plain)
-                                .contextMenu { Button("在 Finder 显示原件") { model.revealAttachment(file) } }
+                                                                .contextMenu {
+                                    Button("插入到需求正文") {
+                                        model.perform { try model.linkFromProject(file, to: .requirement, selection: model.selectionID) }
+                                    }
+                                    Button("插入到 Prompt") {
+                                        model.perform { try model.linkFromProject(file, to: .prompt, selection: model.selectionID) }
+                                    }
+                                    Button("在 Finder 显示原件") { model.revealAttachment(file) }
+                                }
                             if highlighted == file.id {
                                 IconButton("在 Finder 显示原件", "arrow.up.right.square") { model.revealAttachment(file) }
                             }
@@ -241,8 +244,6 @@ private struct PromptPane: View {
     @Environment(VaultSession.self) private var model
     @State private var files: PickerTarget?
     @State private var versionsOpen = false
-    @State private var showPreview = false
-    @State private var focusRequest = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -261,10 +262,8 @@ private struct PromptPane: View {
                             files = nil
                         }
                     }
-                IconButton(showPreview ? "编辑 Prompt Markdown" : "预览 Prompt Markdown", showPreview ? "pencil" : "eye") {
-                    showPreview.toggle()
-                    if !showPreview { focusRequest += 1 }
-                }
+                EditorModeMenu(part: .prompt)
+                IconButton("复制 Prompt 原文", "document.on.document") { model.copyBuffer(.prompt) }
                 IconButton("Prompt 历史 \(model.versionRows.count)", "clock.arrow.circlepath") {
                     model.stopPreview()
                     versionsOpen.toggle()
@@ -276,7 +275,7 @@ private struct PromptPane: View {
                     .help("只保存 Prompt 工作稿，不保存正文或原件")
             }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
             Divider()
-            VaultMarkdownPane(part: .prompt, preview: showPreview, focusRequest: focusRequest)
+            LiveMarkdownEditor(part: .prompt)
         }
     }
 
@@ -332,7 +331,8 @@ private struct PromptHistoryView: View {
                     Spacer()
                     Button("返回列表") { model.stopPreview() }
                 }
-                HistoryMarkdownPane(reading: previous)
+                LiveMarkdownEditor(part: .prompt, history: previous)
+                Button("复制历史 Markdown 原文") { model.copySource(previous.text.value, to: .general) }
                 Button("用作 Prompt 工作稿…") { confirm = true }
                     .disabled(model.progress != nil)
             } else if model.versionRows.isEmpty {
@@ -355,7 +355,7 @@ private struct PromptHistoryView: View {
             .confirmationDialog("替换当前 Prompt 工作稿？", isPresented: $confirm, titleVisibility: .visible) {
                 Button("替换工作稿", role: .destructive) { model.perform { try model.usePreview() } }
             } message: {
-                Text("只替换当前 Prompt 工作稿，正文、原件和已保存版本不会改变。")
+                Text("当前工作稿未另存版本的内容将被替换。要保留这些修改，请先取消并保存版本。正文、原件和已有历史不会改变。")
             }
     }
 }

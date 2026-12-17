@@ -4,6 +4,16 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+public struct MarkdownReference: Hashable, Sendable {
+    public let href: String
+    public let label: String
+    public let image: Bool
+    public var assetKey: String { image ? "image:" + href : "link:" + href }
+    public init(href: String, label: String, image: Bool) {
+        self.href = href; self.label = label; self.image = image
+    }
+}
+
 public struct MarkdownAsset: Sendable {
     public let attachment: VaultAttachment
     public let thumbnail: CGImage?
@@ -35,6 +45,14 @@ extension VaultStore {
             ? try ThumbnailCache.shared.decode(source.file)
             : nil
         return MarkdownAsset(attachment: source.asset, thumbnail: thumbnail)
+    }
+
+    /// Full-image viewing has a separate, non-caching budget from editor thumbnails.
+    public func displayImage(_ reference: MarkdownReference, demand: VaultDemand) throws -> MarkdownAsset {
+        let source = try openMarkdownAttachment(VaultMarkdownPath.components(reference.href), demand: demand)
+        defer { try? source.file.close() }
+        let pixels = source.asset.group == .images ? try ThumbnailCache.shared.decode(source.file, maximumSide: 3072, cached: false) : nil
+        return MarkdownAsset(attachment: source.asset, thumbnail: pixels)
     }
 
     public func revealMarkdownAsset(_ reference: MarkdownReference, demand: VaultDemand) throws -> URL {
@@ -71,12 +89,12 @@ private final class ThumbnailCache: @unchecked Sendable {
 
     init() { values.totalCostLimit = 24 * 1024 * 1024; values.countLimit = 80 }
 
-    func decode(_ file: FileHandle) throws -> CGImage? {
+    func decode(_ file: FileHandle, maximumSide: Int = 1024, cached: Bool = true) throws -> CGImage? {
         var info = stat()
         let limit = 64 * 1024 * 1024
         guard fstat(file.fileDescriptor, &info) == 0, info.st_size > 0, info.st_size <= limit else { return nil }
         let key = "\(info.st_dev):\(info.st_ino):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_size)" as NSString
-        if let cached = values.object(forKey: key)?.value { return cached }
+        if cached, let pixels = values.object(forKey: key)?.value { return pixels }
         var bytes = Data()
         while let next = try file.read(upToCount: 1_048_576), !next.isEmpty {
             try Task.checkCancellation()
@@ -95,10 +113,10 @@ private final class ThumbnailCache: @unchecked Sendable {
             return nil
         }
         try Task.checkCancellation()
-        let options = [kCGImageSourceThumbnailMaxPixelSize: 1024, kCGImageSourceCreateThumbnailFromImageAlways: true,
+        let options = [kCGImageSourceThumbnailMaxPixelSize: maximumSide, kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
-        values.setObject(Pixels(thumbnail), forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height)
+        if cached { values.setObject(Pixels(thumbnail), forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height) }
         return thumbnail
     }
 }

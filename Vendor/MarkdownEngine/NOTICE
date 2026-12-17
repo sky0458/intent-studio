@@ -1,0 +1,9 @@
+Works included in Intent Studio
+-------------------------------
+SwiftMarkdownEngine (the MarkdownEngine core by Luca Chen)
+https://github.com/werk-42/swift-markdown-engine
+Copyright 2026 Luca Chen.
+Licensed under the Apache License, Version 2.0. See LICENSE.
+Modified for Intent Studio; see UPSTREAM.md and source change notices.
+The upstream archive has no standalone NOTICE file. This notice records
+the upstream attribution without changing the original license.

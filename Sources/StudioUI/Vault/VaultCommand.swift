@@ -1,4 +1,5 @@
 import Foundation
+import MarkdownEngine
 import StudioCore
 
 /// Explicit local commands for inspecting portable data and creating isolated examples.
@@ -6,6 +7,12 @@ import StudioCore
 public enum VaultCommand {
     public static func run(_ args: [String]) async throws -> Bool {
         switch args.first {
+        case "--v4-native-diagnostics":
+            guard args.count == 2 || args.count == 3,
+                  let seconds = args.count == 3 ? Double(args[2]) : 60 else {
+                throw VaultError.invalid("--v4-native-diagnostics <不存在的目录> [输入采样秒数]")
+            }
+            try await NativeEditorDiagnostics.run(in: URL(filePath: args[1], directoryHint: .isDirectory), seconds: seconds)
         case "--vault-example":
             guard args.count == 2 else { throw VaultError.invalid("--vault-example <不存在的目录>") }
             try await sample(URL(filePath: args[1], directoryHint: .isDirectory))
@@ -59,11 +66,17 @@ public enum VaultCommand {
     }
 
     private static func render(_ text: String, as label: String, demand: VaultDemand, in store: VaultStore) async throws -> RenderCheck {
-        guard let preview = await RenderedMarkdown.make(text, recent: [], store: store, demand: demand) else {
-            throw VaultError.invalid("预览校验已取消")
+        let links = StandardMarkdownInspection(text).links
+        var visited = Set<String>()
+        var imageCount = 0
+        var fileCount = 0
+        for link in links where visited.insert(link.href).inserted {
+            let target = MarkdownReference(href: link.href, label: link.label, image: link.image)
+            if let asset = try? store.markdownAsset(target, demand: demand) {
+                if asset.thumbnail == nil { fileCount += 1 } else { imageCount += 1 }
+            }
         }
-        return RenderCheck(document: label, decodedImages: preview.local.values.count { $0.thumbnail != nil },
-                           verifiedFiles: preview.local.values.count { $0.thumbnail == nil })
+        return RenderCheck(document: label, decodedImages: imageCount, verifiedFiles: fileCount)
     }
 
     private static func sample(_ root: URL) async throws {

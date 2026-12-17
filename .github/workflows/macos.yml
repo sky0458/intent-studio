@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main]
+    branches: [main, feat/v4-native-markdown]
   pull_request:
   workflow_dispatch:
 
@@ -22,6 +22,10 @@ jobs:
           xcodebuild -version
           swift --version
           uname -m
+      - name: Verify the vendored package is self-contained
+        run: |
+          swift package show-dependencies --format json > "$RUNNER_TEMP/dependencies.json"
+          python3 -c 'import json, sys; assert not json.load(open(sys.argv[1]))["dependencies"]' "$RUNNER_TEMP/dependencies.json"
       - name: Verify file vault, native clipboard, Markdown image views and history
         run: swift test -j 2
       - name: Release build and ad-hoc code signature
@@ -32,9 +36,15 @@ jobs:
           shasum -a 256 -c IntentStudio-*.sha256
           ditto -x -k IntentStudio-*.zip "$RUNNER_TEMP/unpacked"
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/Intent Studio.app"
+          resources="$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/Resources/ThirdParty/MarkdownEngine"
+          cmp ../Vendor/MarkdownEngine/LICENSE "$resources/LICENSE"
+          cmp ../Vendor/MarkdownEngine/NOTICE "$resources/NOTICE"
+          xcrun vtool -show-build "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" | grep -E 'minos[[:space:]]+14\.0'
+
       - name: Reopen, move and render a vault made by the packaged application
         run: ./Scripts/smoke.sh "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio"
       - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
         with:
           name: IntentStudio-macOS
           path: |
