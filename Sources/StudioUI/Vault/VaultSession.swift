@@ -51,6 +51,10 @@ public final class VaultSession {
     private(set) var assets: [VaultAttachment] = []
     private(set) var selectedGroup: VaultAttachmentGroup?
     private(set) var materialProblem: String?
+    private(set) var materialSelection: Set<String> = []
+    private(set) var materialReveal: MaterialReveal?
+    var materialPreview: MaterialPreviewState?
+    private(set) var lastMaterialTarget: VaultDocument = .requirement
     private(set) var errorDocument: VaultDocument?
     public private(set) var progress: String?
     private(set) var importing: VaultDocument?
@@ -63,12 +67,17 @@ public final class VaultSession {
     // Native selection moves are not a source change. Publishing them here
     // would invalidate both SwiftUI representables during the same AppKit edit.
     @ObservationIgnored private var nativeSelections: [VaultDocument: NSRange] = [:]
+    @ObservationIgnored private var materialEditors: [VaultDocument: [MaterialEditorTarget]] = [:]
+    @ObservationIgnored private var materialInsertTask: Task<Void, Never>?
+    @ObservationIgnored private var materialCopyTask: Task<Void, Never>?
+    @ObservationIgnored private var materialLocateTask: Task<Void, Never>?
     @ObservationIgnored private var saveTasks: [VaultDocument: Task<Void, Never>] = [:]
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private let defaults: UserDefaults?
     private static let rootKey = "intent-studio.vault"
     private static let locationKey = "intent-studio.vault-current"
     private static let layoutKey = "intent-studio.vault-layout-v1"
+    private static let materialTargetKey = "intent-studio.material-target"
 
     public convenience init(root: URL? = nil, preferences: Bool = true) {
         self.init(root: root, defaults: preferences ? .standard : nil)
@@ -76,6 +85,9 @@ public final class VaultSession {
 
     init(root: URL? = nil, defaults: UserDefaults?) {
         self.defaults = defaults
+        if let target = defaults?.string(forKey: Self.materialTargetKey).flatMap(VaultDocument.init(rawValue:)) {
+            lastMaterialTarget = target
+        }
         for part in VaultDocument.allCases {
             modes[part] = defaults?.string(forKey: "intent-studio.editor.mode." + part.rawValue)
                 .flatMap(VaultEditorMode.init(rawValue:)) ?? .live
@@ -121,7 +133,7 @@ public final class VaultSession {
     func editorMode(_ part: VaultDocument) -> VaultEditorMode { modes[part] ?? .live }
 
     func setEditorMode(_ mode: VaultEditorMode, for part: VaultDocument) {
-        guard editorMode(part) != mode else { return }
+        guard importing != part, editorMode(part) != mode else { return }
         modes[part] = mode
         defaults?.set(mode.rawValue, forKey: "intent-studio.editor.mode." + part.rawValue)
     }
@@ -240,7 +252,7 @@ public final class VaultSession {
     }
 
     func edit(_ value: String, in part: VaultDocument) {
-        guard demand != nil, importing != part,
+        guard demand != nil, importing != part, editorMode(part) != .reading,
               var current = storedBuffer(part), !current.text.utf8.elementsEqual(value.utf8) else { return }
         current.text = value
         current.revision &+= 1
@@ -346,6 +358,13 @@ public final class VaultSession {
         requirementBuffer = nil
         promptBuffer = nil
         nativeSelections.removeAll()
+        materialEditors.removeAll()
+        materialInsertTask?.cancel(); materialInsertTask = nil
+        materialCopyTask?.cancel(); materialCopyTask = nil
+        materialLocateTask?.cancel(); materialLocateTask = nil
+        materialSelection = []
+        materialReveal = nil
+        materialPreview = nil
         focused = .requirement
         selectionID = UUID()
         versionRows = []
@@ -394,14 +413,19 @@ public final class VaultSession {
             assets = try store.attachments(in: project.name)
             materialProblem = nil
             if let selectedGroup, !assets.contains(where: { $0.group == selectedGroup }) { self.selectedGroup = nil }
+            chooseMaterials(materialSelection)
         } catch {
             assets = []
             selectedGroup = nil
+            materialSelection = []
             materialProblem = error.localizedDescription
         }
     }
 
-    func chooseGroup(_ group: VaultAttachmentGroup?) { selectedGroup = group }
+    func chooseGroup(_ group: VaultAttachmentGroup?) {
+        selectedGroup = group
+        chooseMaterials(materialSelection)
+    }
 
     func setAttachmentDirectory(_ relative: String, project: String) throws {
         try ensureIdle()
@@ -414,7 +438,9 @@ public final class VaultSession {
     }
 
     func paste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, replacing: Bool = false) async throws {
-        guard let store, let demand else { return }
+        guard editorMode(part) != .reading, let store, let demand else {
+            throw VaultError.invalid("该目标是只读的，无法导入附件。")
+        }
         try flush(part)
         guard let shown = buffer(part).baseline else { throw VaultError.missingLibrary }
         let captured = selectionID
@@ -451,7 +477,8 @@ public final class VaultSession {
     }
 
     func chooseFiles() {
-        guard demand != nil, progress == nil else { return }
+        let selected = selectionID
+        guard mayInsertMaterials(into: .requirement, selection: selected) else { return }
         let picker = NSOpenPanel()
         picker.canChooseDirectories = false
         picker.canChooseFiles = true
@@ -459,11 +486,11 @@ public final class VaultSession {
         picker.resolvesAliases = false
         picker.prompt = "复制文件并链接到正文"
         guard picker.runModal() == .OK, !picker.urls.isEmpty else { return }
-        startMaterialPaste(picker.urls.map(VaultImport.file), selection: selectionID)
+        startMaterialPaste(picker.urls.map(VaultImport.file), selection: selected)
     }
 
     func startMaterialPaste(_ items: [VaultImport], selection: UUID) {
-        guard selectionID == selection else { return }
+        guard mayInsertMaterials(into: .requirement, selection: selection) else { return }
         startPaste(items, at: attachmentInsertion(in: .requirement), into: .requirement, selection: selection)
     }
 
@@ -473,7 +500,7 @@ public final class VaultSession {
 
     func startPaste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, selection: UUID,
                     replacing: Bool = false) {
-        guard selectionID == selection, demand != nil, progress == nil else { return }
+        guard mayInsertMaterials(into: part, selection: selection) else { return }
         let length = buffer(part).text.utf16.count
         let start = max(0, min(range.location, length))
         let end = start + max(0, min(range.length, length - start))
@@ -492,8 +519,9 @@ public final class VaultSession {
         }
     }
 
+    /// Headless sample builder still exercises the portable storage API.
     func linkFromProject(_ file: VaultAttachment, to part: VaultDocument, selection: UUID) throws {
-        guard selection == selectionID, let store, let demand else {
+        guard mayInsertMaterials(into: part, selection: selection), let store, let demand else {
             throw VaultError.invalid("当前需求已切换。请在当前编辑器重新选择附件。")
         }
         try ensureIdle()
@@ -575,4 +603,212 @@ public final class VaultSession {
             self?.notice = ""
         }
     }
+}
+
+extension VaultSession {
+    var selectedMaterials: [VaultAttachment] { materialsInSelectedGroup.filter { materialSelection.contains($0.id) } }
+
+    func chooseMaterials(_ ids: Set<String>) {
+        let available = Set(materialsInSelectedGroup.lazy.map(\.id))
+        let scoped = ids.intersection(available)
+        if scoped != materialSelection { materialSelection = scoped }
+    }
+
+    func mayInsertMaterials(into part: VaultDocument, selection: UUID) -> Bool {
+        selectionID == selection && demand != nil && progress == nil && editorMode(part) != .reading
+    }
+
+    func mountMaterialEditor(_ view: NSTextView, in part: VaultDocument, selection: UUID) {
+        guard selection == selectionID, materialEditors[part]?.contains(where: { $0.view === view }) != true else { return }
+        materialEditors[part, default: []].removeAll { $0.view == nil }
+        materialEditors[part, default: []].append(.init(view, selection: selection))
+    }
+
+    func unmountMaterialEditor(_ view: NSTextView, in part: VaultDocument, selection: UUID) {
+        guard selection == selectionID else { return }
+        materialEditors[part]?.removeAll { $0.view == nil || $0.view === view }
+    }
+
+    private func materialEditor(in part: VaultDocument, selection: UUID) -> NSTextView? {
+        guard mayInsertMaterials(into: part, selection: selection), let views = materialEditors[part] else { return nil }
+        // During an identity swap SwiftUI can mount two views for the same
+        // document and dismantle the newer one after it has rendered a sizing
+        // pass. The remaining view does not have to receive another update.
+        var installed: NSTextView?
+        for target in views.reversed() where target.selection == selection {
+            guard let view = target.view, MarkdownEditorAccess.acceptsReferences(in: view) else { continue }
+            if view.window?.firstResponder === view { return view }
+            if installed == nil { installed = view }
+        }
+        return installed
+    }
+
+    @discardableResult
+    func insertMaterials(_ assets: [VaultAttachment], into part: VaultDocument, selection: UUID,
+                         landing requested: MarkdownReferenceLanding? = nil) -> Bool {
+        guard mayInsertMaterials(into: part, selection: selection), let store, let demand else {
+            if selectionID == selection { notify("目标不可编辑，未插入材料。") }; return false
+        }
+        guard !assets.isEmpty, assets.count <= MaterialLinkEdit.limit else {
+            notify("请选择 1–\(MaterialLinkEdit.limit) 项原件。"); return false
+        }
+        guard let editor = materialEditor(in: part, selection: selection) else {
+            notify("目标编辑区尚未就绪，或正在输入法组字。"); return false
+        }
+        let snapshot = buffer(part)
+        let landing = requested ?? MarkdownEditorAccess.referenceLanding(in: editor,
+            at: attachmentInsertion(in: part).location, block: MaterialLinkEdit.prefersBlock(assets))
+        guard let landing, snapshot.text.utf8.elementsEqual(editor.string.utf8) else {
+            notify("光标位置已失效，请重新插入。")
+            return false
+        }
+        // Competing operations never reuse a stale offset and never mix batches.
+        materialInsertTask?.cancel()
+        materialInsertTask = Task { [weak self] in
+            let work = Task.detached(priority: .userInitiated) {
+                for asset in assets {
+                    try Task.checkCancellation()
+                    let verified = try store.attachmentInfo(asset.materialReference, demand: demand)
+                    guard verified.attachment == asset else { throw VaultError.missing }
+                }
+                let disk = try store.read(part, of: demand)
+                guard disk == snapshot.baseline || disk.value.utf8.elementsEqual(snapshot.text.utf8) else {
+                    throw VaultError.conflict(part.filename)
+                }
+                return try MaterialLinkEdit.plan(assets, into: snapshot.text, at: landing)
+            }
+            do {
+                let edit = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                guard !Task.isCancelled, let self, self.selectionID == selection else { return }
+                // SwiftUI can replace the native view while the file check runs.
+                // Reacquire the editor for exactly this demand, never a retained
+                // view whose NSTextView delegate belonged to the old coordinator.
+                guard let editor = materialEditor(in: part, selection: selection) else {
+                    notify("目标编辑区已变化，未插入材料。"); return
+                }
+                guard buffer(part).revision == snapshot.revision,
+                      editor.string.utf8.elementsEqual(snapshot.text.utf8) else {
+                    notify("编辑内容在插入期间已变化，未插入材料。"); return
+                }
+                guard let edit else { notify("这里已引用所选材料"); return }
+                if MarkdownEditorAccess.replaceObjectSource(in: editor, range: edit.mutation.range,
+                    expected: "", replacement: edit.mutation.replacement, action: "插入材料引用") {
+                    lastMaterialTarget = part
+                    defaults?.set(part.rawValue, forKey: Self.materialTargetKey)
+                    editor.window?.makeFirstResponder(editor)
+                    editor.scrollRangeToVisible(editor.selectedRange())
+                    notify("已在\(part.materialTargetName)插入 \(edit.count) 个引用，原件未复制")
+                } else { notify("编辑区拒绝了这次插入，原件未变。") }
+            } catch is CancellationError {}
+            catch {
+                guard !Task.isCancelled, let self, selectionID == selection else { return }
+                errorDocument = part; self.error = error.localizedDescription
+            }
+        }
+        return true
+    }
+
+    /// A material marker is terminal, including expired tokens and other
+    /// projects. Its ordinary file representation is for external apps only.
+    func pasteCopiedMaterials(_ board: NSPasteboard, at range: NSRange, into part: VaultDocument, selection: UUID) -> Bool {
+        guard board.availableType(from: [AttachmentClipboard.materialCopyType]) != nil else { return false }
+        guard mayInsertMaterials(into: part, selection: selection),
+              let store, let demand, let editor = materialEditor(in: part, selection: selection) else {
+            if selectionID == selection { notify("目标编辑区尚未就绪或只读，未粘贴。") }
+            return true
+        }
+        guard let ticket = AttachmentClipboard.recognized(on: board, type: AttachmentClipboard.materialCopyType),
+              ticket.vault.root == store.root, ticket.demand.project == demand.project else {
+            notify("不能粘贴跨项目或已失效的材料引用。"); return true
+        }
+        let files = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
+        let chosen = ticket.references.compactMap { VaultMarkdownPath.referenceID($0.href).flatMap { files[$0] } }
+        guard chosen.count == ticket.references.count, !chosen.isEmpty,
+              let landing = MarkdownEditorAccess.referenceLanding(in: editor, at: NSMaxRange(range),
+                                                                  block: MaterialLinkEdit.prefersBlock(chosen)) else {
+            notify("材料或光标位置已变化，未插入。"); return true
+        }
+        _ = insertMaterials(chosen, into: part, selection: selection, landing: landing)
+        return true
+    }
+
+    func queueMaterialCopy(_ assets: [VaultAttachment], mode: MaterialCopy, to board: NSPasteboard) {
+        let selection = selectionID
+        materialCopyTask?.cancel()
+        materialCopyTask = Task { [weak self] in await self?.copyMaterials(assets, mode: mode, selection: selection, to: board) }
+    }
+
+    func copyMaterials(_ assets: [VaultAttachment], mode: MaterialCopy, selection: UUID, to board: NSPasteboard) async {
+        guard selection == selectionID, let store, let demand, !assets.isEmpty, assets.count <= MaterialLinkEdit.limit else {
+            if selection == selectionID { notify("请选择 1–\(MaterialLinkEdit.limit) 项材料后复制。") }; return
+        }
+        let refs = assets.map(\.materialReference)
+        let change = board.changeCount
+        do {
+            let work = Task.detached(priority: .userInitiated) {
+                try AttachmentClipboard.prepare(refs, vault: store, demand: demand, images: mode == .contents)
+            }
+            let payload = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            guard !Task.isCancelled, self.store === store, selectionID == selection, board.changeCount == change,
+                  payload.map(\.file.attachment) == assets else { return }
+            if mode == .markdown {
+                guard copySource(assets.map(\.markdown).joined(separator: "\n"), to: board) else {
+                    throw VaultError.invalid("无法写入剪贴板。")
+                }
+                notify("已复制 \(assets.count) 个 Markdown 相对引用")
+            } else {
+                let ticket = AttachmentClipboard.Ticket(vault: store, demand: demand, references: refs)
+                guard AttachmentClipboard.publish(payload, ticket: ticket, to: board, type: AttachmentClipboard.materialCopyType) else {
+                    throw VaultError.invalid("无法写入剪贴板。")
+                }
+                notify("已复制 \(assets.count) 项原件")
+            }
+        } catch is CancellationError {}
+        catch { if !Task.isCancelled, selectionID == selection { self.error = error.localizedDescription } }
+    }
+
+    func previewMaterials(_ assets: [VaultAttachment]) {
+        guard demand != nil, let first = assets.first else { return }
+        let shown = assets.allSatisfy { $0.group == .images } ? assets : [first]
+        materialPreview = .init(request: .init(links: shown.map(\.materialPreviewLink), start: 0), selection: selectionID)
+    }
+
+    func locateOriginalMaterial(_ reference: MarkdownReference, selection: UUID) {
+        guard selectionID == selection, let store, let demand else { return }
+        materialLocateTask?.cancel()
+        materialLocateTask = Task { [weak self] in
+            let work = Task.detached(priority: .userInitiated) {
+                try store.attachmentInfo(reference, demand: demand).attachment
+            }
+            do {
+                let asset = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                guard !Task.isCancelled, let self, self.store === store, selectionID == selection else { return }
+                if !assets.contains(asset) { loadAttachments() }
+                guard assets.contains(asset) else { throw VaultError.missing }
+                if let selectedGroup, selectedGroup != asset.group { self.selectedGroup = nil }
+                chooseMaterials([asset.id])
+                dockOpen = true
+                materialReveal = .init(assetID: asset.id)
+            } catch is CancellationError {}
+            catch { if !Task.isCancelled, self?.selectionID == selection { self?.error = error.localizedDescription } }
+        }
+    }
+
+    func materialPreviewContext(_ state: MaterialPreviewState) -> AttachmentPreviewContext? {
+        guard state.selection == selectionID, let store, let demand else { return nil }
+        let selection = state.selection
+        return .init(vault: store, demand: demand,
+            current: { [weak self] in self?.selectionID == selection && self?.materialPreview?.id == state.id },
+            reveal: { [weak self] in self?.revealMarkdown($0, selection: selection) },
+            open: { [weak self] in self?.openMarkdown($0, selection: selection) },
+            copy: { [weak self] link, images in
+                guard let self, selectionID == selection, let id = VaultMarkdownPath.referenceID(link.href),
+                      let asset = assets.first(where: { $0.id == id }) else { return }
+                queueMaterialCopy([asset], mode: images ? .contents : .files, to: .general)
+            }, error: { [weak self] in self?.error = $0 })
+    }
+}
+
+extension VaultDocument {
+    var materialTargetName: String { self == .requirement ? "需求正文" : "Prompt 工作稿" }
 }

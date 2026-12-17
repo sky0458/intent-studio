@@ -15,7 +15,8 @@ public struct VaultAttachment: Identifiable, Equatable, Sendable {
     }
 
     public var markdown: String {
-        let label = filename.replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
+        let label = filename.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
         let image = group == .images ? "!" : ""
         return "\(image)[\(label)](\(markdownHref))"
     }

@@ -22,6 +22,11 @@ public struct MarkdownAsset: Sendable {
 
 /// The preview accepts exactly the relative links written by the app, plus equivalent plain UTF-8 names.
 public enum VaultMarkdownPath {
+    /// Canonical project-relative identity for reference comparison; no IO.
+    public static func referenceID(_ href: String) -> String? {
+        (try? components(href))?.joined(separator: "/")
+    }
+
     static func components(_ href: String) throws -> [String] {
         let raw = href.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard raw.count >= 5, raw.count <= 16, raw[0] == "..", raw[1] == "..", !href.contains("?"), !href.contains("#") else {

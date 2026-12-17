@@ -5,6 +5,7 @@ import SwiftUI
 /// Confines file/image paste to the actual accessory that the user focused, never the whole window.
 @MainActor
 final class MaterialPasteView: NSView {
+    var acceptReference: (NSPasteboard) -> Bool = { _ in false }
     var accepted: ([VaultImport]) -> Void = { _ in }
     var isPasteEnabled = true
     private var monitor: Any?
@@ -50,6 +51,7 @@ final class MaterialPasteView: NSView {
 
     @discardableResult
     func accept(_ pasteboard: NSPasteboard) -> Bool {
+        if acceptReference(pasteboard) { return true }
         guard isPasteEnabled, let imports = VaultPasteboard.attachments(from: pasteboard) else { return false }
         accepted(imports)
         return true
@@ -75,11 +77,14 @@ final class MaterialPasteView: NSView {
 struct MaterialPasteTarget<Content: View>: NSViewRepresentable {
     let enabled: Bool
     let accepted: ([VaultImport]) -> Void
+    let acceptReference: (NSPasteboard) -> Bool
     let content: Content
 
-    init(enabled: Bool, accepted: @escaping ([VaultImport]) -> Void, @ViewBuilder content: () -> Content) {
+    init(enabled: Bool, accepted: @escaping ([VaultImport]) -> Void,
+         acceptReference: @escaping (NSPasteboard) -> Bool = { _ in false }, @ViewBuilder content: () -> Content) {
         self.enabled = enabled
         self.accepted = accepted
+        self.acceptReference = acceptReference
         self.content = content()
     }
 
@@ -87,6 +92,7 @@ struct MaterialPasteTarget<Content: View>: NSViewRepresentable {
     func updateNSView(_ view: MaterialPasteView, context: Context) {
         view.isPasteEnabled = enabled
         view.accepted = accepted
+        view.acceptReference = acceptReference
         view.update(AnyView(content))
     }
 

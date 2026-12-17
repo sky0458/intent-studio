@@ -34,3 +34,7 @@ V4.1 source audit: shared the raster table's cell edges with native hit testing
 terminal reject state for stale trusted drags, and refined attachment grouping.
 No vault, workbook, preview, or product-specific clipboard dependencies enter
 MarkdownEngine.
+
+V4.1 material board work adds a host-registered private reference transfer and
+a nonblocking TextKit landing indicator without introducing vault concepts to
+the engine. Existing file drops and document-object moves are unchanged.

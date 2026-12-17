@@ -39,7 +39,7 @@ final class NativeTextViewContainer: NSView {
     /// which places the insertion point at the nearest text. File drop types only, so a
     /// drag of text still has the text view alone.
     func updateFileDropRegistration() {
-        let types = textView?.fileDrop != nil ? NativeTextView.fileDropTypes : []
+        let types = textView?.hostedFileDropTypes ?? []
         for view in [self, headerDropCatcher].compactMap({ $0 }) {
             if types.isEmpty { view.unregisterDraggedTypes() } else { view.registerForDraggedTypes(types) }
         }

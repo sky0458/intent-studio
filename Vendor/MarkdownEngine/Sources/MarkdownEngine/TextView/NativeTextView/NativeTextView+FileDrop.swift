@@ -23,10 +23,15 @@ extension NativeTextView {
     static let fileDropTypes: [NSPasteboard.PasteboardType] = [.fileURL, .png, .tiff]
         + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
 
+    var hostedFileDropTypes: [NSPasteboard.PasteboardType] {
+        var types = fileDrop != nil ? Self.fileDropTypes : []
+        if let type = standardHost?.dropReference?.type { types.append(type) }
+        return types
+    }
+
     override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
         let types = super.acceptableDragTypes
-        guard fileDrop != nil else { return types }
-        return types + Self.fileDropTypes.filter { !types.contains($0) }
+        return types + hostedFileDropTypes.filter { !types.contains($0) }
     }
 
     /// The files a drag carries, read once per drag; nil for a drag without any (text
@@ -49,6 +54,7 @@ extension NativeTextView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         isTrackingDrag = true
+        if let route = referenceDropRoute(sender) { return updateReferenceDrop(sender, using: route) }
         guard let drop = fileDropAction(for: sender) else { return super.draggingEntered(sender) }
         guard drop.action == .insert else { return operation(for: drop.action, sender) }
         let result = super.draggingEntered(sender)
@@ -58,6 +64,7 @@ extension NativeTextView {
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         isTrackingDrag = true
+        if let route = referenceDropRoute(sender) { return updateReferenceDrop(sender, using: route) }
         guard let drop = fileDropAction(for: sender) else { return super.draggingUpdated(sender) }
         guard drop.action == .insert else { return operation(for: drop.action, sender) }
         let result = super.draggingUpdated(sender)
@@ -66,17 +73,20 @@ extension NativeTextView {
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
+        let hosted = sender.flatMap(referenceDropRoute) != nil
         stopTrackingDrag()
-        super.draggingExited(sender)
+        if !hosted { super.draggingExited(sender) }
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
+        let hosted = referenceDropRoute(sender) != nil
         stopTrackingDrag()
-        super.draggingEnded(sender)
+        if !hosted { super.draggingEnded(sender) }
     }
 
     /// The text caret is back: its workarounds place it again once AppKit has restored it.
     private func stopTrackingDrag() {
+        clearReferenceDropMarker()
         guard isTrackingDrag else { return }
         isTrackingDrag = false
         DispatchQueue.main.async { [weak self] in
@@ -98,12 +108,30 @@ extension NativeTextView {
     /// the answer is not none. Its own answer runs first: skipping it for a type such
     /// as `NSFilenamesPboardType` left no insertion point at all (measured).
     override func dragOperation(for dragInfo: NSDraggingInfo, type: NSPasteboard.PasteboardType) -> NSDragOperation {
+        if let route = referenceDropRoute(dragInfo), type == route.type {
+            return referenceDropProposal(dragInfo, using: route) == nil ? [] : .copy
+        }
         let operation = super.dragOperation(for: dragInfo, type: type)
         return fileDropAction(for: dragInfo)?.action == .insert ? .copy : operation
     }
 
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let route = referenceDropRoute(sender) else { return super.prepareForDragOperation(sender) }
+        return referenceDropProposal(sender, using: route) != nil
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        guard let sender, referenceDropRoute(sender) != nil else { super.concludeDragOperation(sender); return }
+        stopTrackingDrag()
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         stopTrackingDrag()
+        if let route = referenceDropRoute(sender) {
+            // A rejected private reference transfer never falls through to importing a file.
+            guard let landing = referenceDropProposal(sender, using: route) else { return false }
+            return route.perform(sender, landing)
+        }
         if configuration.interactiveObjects, isEditable, !hasMarkedText(), let handler = standardHost?.dropObject {
             let target = fileDropTarget(at: convert(sender.draggingLocation, from: nil)).index
             if target >= 0, target <= (textStorage?.length ?? 0) {
@@ -222,7 +250,7 @@ extension NativeTextView {
     }
 
     /// TextKit's insertion point at `offset`, in view coordinates.
-    private func caretRect(at offset: Int) -> CGRect? {
+    func caretRect(at offset: Int) -> CGRect? {
         guard let tlm = textLayoutManager, let tcs = tlm.textContentManager,
               let location = tcs.location(tcs.documentRange.location, offsetBy: offset) else { return nil }
         var frame: CGRect?

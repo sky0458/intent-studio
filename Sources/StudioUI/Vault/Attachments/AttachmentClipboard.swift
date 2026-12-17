@@ -19,18 +19,21 @@ import UniformTypeIdentifiers
     }
 
     static let privateType = NSPasteboard.PasteboardType("com.sky0458.intent-studio.attachment-ticket.v1")
-    private static var tokens: [UUID: Ticket] = [:]
+    static let materialCopyType = NSPasteboard.PasteboardType("com.sky0458.intent-studio.material-copy.v1")
+    static let materialDragType = NSPasteboard.PasteboardType("com.sky0458.intent-studio.material-drag.v1")
+    private static var tokens: [UUID: (Ticket, NSPasteboard.PasteboardType)] = [:]
     private static var order: [UUID] = []
 
-    static func recognized(on board: NSPasteboard) -> Ticket? {
-        guard let token = board.pasteboardItems?.first?.string(forType: privateType).flatMap(UUID.init(uuidString:)) else { return nil }
+    static func recognized(on board: NSPasteboard, type: NSPasteboard.PasteboardType = privateType) -> Ticket? {
+        guard let token = board.pasteboardItems?.first?.string(forType: type).flatMap(UUID.init(uuidString:)),
+              let entry = tokens[token], entry.1 == type else { return nil }
         // External input is only a lookup nonce, never a filename, URL, or recipe.
-        return tokens[token]
+        return entry.0
     }
 
-    static func issue(_ ticket: Ticket) -> UUID {
+    static func issue(_ ticket: Ticket, type: NSPasteboard.PasteboardType = privateType) -> UUID {
         let id = UUID()
-        tokens[id] = ticket
+        tokens[id] = (ticket, type)
         order.append(id)
         if order.count > 24 { tokens.removeValue(forKey: order.removeFirst()) }
         return id
@@ -51,13 +54,14 @@ import UniformTypeIdentifiers
         }
     }
 
-    static func publish(_ values: [Payload], ticket: Ticket, to board: NSPasteboard) -> Bool {
+    static func publish(_ values: [Payload], ticket: Ticket, to board: NSPasteboard,
+                        type: NSPasteboard.PasteboardType = privateType) -> Bool {
         guard !values.isEmpty else { return false }
-        let uid = issue(ticket)
+        let uid = issue(ticket, type: type)
         let items = values.enumerated().map { index, item -> NSPasteboardItem in
             let paste = NSPasteboardItem()
             paste.setString(item.file.url.absoluteString, forType: .fileURL)
-            if index == 0 { paste.setString(uid.uuidString, forType: privateType) }
+            if index == 0 { paste.setString(uid.uuidString, forType: type) }
             if let original = item.pixels {
                 paste.setData(original.bytes, forType: .init(original.type))
                 if let png = item.pngFallback { paste.setData(png, forType: .png) }

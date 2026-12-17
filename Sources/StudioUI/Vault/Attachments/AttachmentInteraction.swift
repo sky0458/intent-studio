@@ -176,6 +176,11 @@ struct AttachmentPreviewRequest: Identifiable {
                    action("复制文件路径", enabled: available) { $0.path(links, in: view) },
                    action("在 Finder 中显示", "folder", enabled: available) { $0.session?.revealMarkdown(link.reference, selection: $0.selection) },
                    action("另存为…", "square.and.arrow.down", enabled: available) { $0.export(link) }]
+        if links.count == 1 {
+            result += [action("在原始材料中定位", "paperclip", enabled: available) {
+                $0.session?.locateOriginalMaterial(link.reference, selection: $0.selection)
+            }]
+        }
         if edit { result += [.init(""), action("移除当前引用", "trash") { $0.remove(links, from: view, actionName: "移除附件引用") }] }
         return result
     }

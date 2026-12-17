@@ -16,6 +16,11 @@ struct VaultWorkArea: View {
             Divider()
             status
         }
+        .sheet(item: Binding(get: { model.materialPreview }, set: { model.materialPreview = $0 })) { state in
+            if let context = model.materialPreviewContext(state) {
+                AttachmentPreview(request: state.request, context: context)
+            }
+        }
     }
 
     private func header(_ item: VaultDemand) -> some View {
@@ -143,13 +148,13 @@ private struct RequirementPane: View {
                         if dockFits { model.dockOpen.toggle() } else { compactMaterials.toggle() }
                     } label: {
                         Label("原始材料", systemImage: "paperclip").lineLimit(1)
-                    }.help("查看项目原件、按类型筛选或直接粘贴新附件")
+                    }.help("拖动已选原件到正文或 Prompt；空格快速预览")
                         .popover(isPresented: $compactMaterials) {
                             materialTarget(selection: selection).frame(width: 285, height: 350)
                         }
                     EditorModeMenu(part: .requirement)
                     IconButton("导入文件到正文", "square.and.arrow.down") { model.chooseFiles() }
-                        .keyboardShortcut("i").disabled(model.progress != nil)
+                        .keyboardShortcut("i").disabled(!model.mayInsertMaterials(into: .requirement, selection: selection))
                 }.padding(.horizontal, 11).frame(height: 38).background(Color.rail)
                 Divider()
                 HStack(spacing: 0) {
@@ -160,15 +165,23 @@ private struct RequirementPane: View {
                     }
                 }
             }
+            .onChange(of: model.materialReveal) { _, reveal in
+                if reveal != nil && !dockFits { compactMaterials = true }
+            }
         }
     }
 
     private func materialTarget(selection: UUID) -> some View {
-        MaterialPasteTarget(enabled: model.progress == nil, accepted: {
+        let acceptReference: (NSPasteboard) -> Bool = { board in
+            model.pasteCopiedMaterials(board, at: model.attachmentInsertion(in: .requirement), into: .requirement, selection: selection)
+        }
+        return MaterialPasteTarget(enabled: model.mayInsertMaterials(into: .requirement, selection: selection), accepted: {
             model.startMaterialPaste($0, selection: selection)
-        }) {
+        }, acceptReference: acceptReference) {
             OriginalMaterialsBoard(paste: {
-                if let data = VaultPasteboard.attachments(from: NSPasteboard.general) {
+                let board = NSPasteboard.general
+                if acceptReference(board) { return }
+                if let data = VaultPasteboard.attachments(from: board) {
                     model.startMaterialPaste(data, selection: selection)
                 } else {
                     model.error = "剪贴板没有可粘贴的图片或本地文件。普通文本请粘贴到编辑器。"
@@ -180,10 +193,10 @@ private struct RequirementPane: View {
 
 private struct OriginalMaterialsBoard: View {
     @Environment(VaultSession.self) private var model
-    @State private var highlighted: String?
     let paste: () -> Void
 
     var body: some View {
+        let shownSelection = model.selectionID
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 3) {
                 Heading(label: "原始材料", count: model.assets.count)
@@ -204,37 +217,40 @@ private struct OriginalMaterialsBoard: View {
                 Text("还没有原件。粘贴后会保存文件并把链接写进需求正文。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(model.materialsInSelectedGroup) { file in
-                        HStack(spacing: 0) {
-                            Button { highlighted = file.id } label: {
-                                Label(file.filename, systemImage: file.group == .images ? "photo" : "doc")
-                                    .lineLimit(2).railItem(highlighted == file.id)
-                            }.buttonStyle(.plain)
-                                                                .contextMenu {
-                                    Button("插入到需求正文") {
-                                        model.perform { try model.linkFromProject(file, to: .requirement, selection: model.selectionID) }
-                                    }
-                                    Button("插入到 Prompt") {
-                                        model.perform { try model.linkFromProject(file, to: .prompt, selection: model.selectionID) }
-                                    }
-                                    Button("在 Finder 显示原件") { model.revealAttachment(file) }
-                                }
-                            if highlighted == file.id {
-                                IconButton("在 Finder 显示原件", "arrow.up.right.square") { model.revealAttachment(file) }
-                            }
+            MaterialTable(files: model.materialsInSelectedGroup, selection: model.materialSelection,
+                reveal: model.materialReveal, model: model)
+                .frame(minHeight: 32, maxHeight: .infinity)
+
+            let chosen = model.selectedMaterials
+            if chosen.count == 1, let item = chosen.first, item.group == .images {
+                RawMaterialThumbnail(file: item).id(item.id)
+            }
+            if !chosen.isEmpty {
+                HStack(spacing: 4) {
+                    Text("已选 \(chosen.count) 项").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 1)
+                    Menu("插入") {
+                        ForEach(VaultDocument.allCases) { part in
+                            Button("插入到\(part.materialTargetName)") {
+                                _ = model.insertMaterials(chosen, into: part, selection: shownSelection)
+                            }.disabled(!model.mayInsertMaterials(into: part, selection: shownSelection))
                         }
                     }
+                    .fixedSize()
+                    .controlSize(.small)
+                    .disabled(chosen.count > MaterialLinkEdit.limit || VaultDocument.allCases.allSatisfy {
+                        !model.mayInsertMaterials(into: $0, selection: model.selectionID)
+                    })
+                    .help("⌘↩ 插入到\(model.lastMaterialTarget.materialTargetName) · 空格预览")
+                    .accessibilityHint("⌘回车插入到\(model.lastMaterialTarget.materialTargetName)")
                 }
             }
-            if let chosen = model.materialsInSelectedGroup.first(where: { $0.id == highlighted && $0.group == .images }) {
-                RawMaterialThumbnail(file: chosen).id(chosen.id)
-            }
             Button(action: paste) {
-                Label("粘贴图片／文件", systemImage: "clipboard")
+                Label("粘贴图片／文件到正文", systemImage: "clipboard")
                     .lineLimit(1)
-            }.controlSize(.small).disabled(model.progress != nil).help("也可点击这里的空白处后按 ⌘V")
+            }.controlSize(.small)
+                .disabled(!model.mayInsertMaterials(into: .requirement, selection: model.selectionID))
+                .help("可点击材料区后按 ⌘V；已入库的材料可直接拖到两栏")
         }.padding(9).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color.rail)
     }
@@ -255,10 +271,10 @@ private struct PromptPane: View {
                         Label("插入附件链接", systemImage: "paperclip").fixedSize()
                     }.controlSize(.small)
                     IconButton("插入附件链接到 Prompt", "paperclip") { chooseLinks() }
-                }.disabled(model.progress != nil)
+                }.disabled(!model.mayInsertMaterials(into: .prompt, selection: model.selectionID))
                     .popover(item: $files) { target in
                         PromptAssetPicker(files: model.assets, failure: model.materialProblem) { asset in
-                            model.perform { try model.linkFromProject(asset, to: .prompt, selection: target.id) }
+                            _ = model.insertMaterials([asset], into: .prompt, selection: target.id)
                             files = nil
                         }
                     }
@@ -280,6 +296,7 @@ private struct PromptPane: View {
     }
 
     private func chooseLinks() {
+        guard model.mayInsertMaterials(into: .prompt, selection: model.selectionID) else { return }
         model.loadAttachments()
         files = PickerTarget(id: model.selectionID)
     }

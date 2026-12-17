@@ -33,6 +33,7 @@ struct EditorModeMenu: View {
         } label: {
             Image(systemName: model.editorMode(part).icon)
         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .disabled(model.importing == part)
             .accessibilityLabel("\(part.title)模式：\(model.editorMode(part).title)")
             .help("选择实时预览、Markdown 源码或只读阅读")
     }
@@ -119,9 +120,13 @@ private struct AttachmentEditorSurface: View {
         var host = MarkdownEditorHost()
         host.accessibilityIdentifier = "vault-editor-" + label
         host.accessibilityLabel = label
-        host.mounted = { interactions.mount($0) }
+        host.mounted = { view in
+            interactions.mount(view)
+            if saved == nil { session.mountMaterialEditor(view, in: part, selection: selection) }
+        }
         host.objects = interactions.routing()
         if saved == nil {
+            host.unmounted = { session.unmountMaterialEditor($0, in: part, selection: selection) }
             host.selection = MarkdownSourceSelection(serial: buffer.caretRequest, range: buffer.caret)
             host.sourceEdit = buffer.nativeEdit
             host.selected = { range in
@@ -132,6 +137,7 @@ private struct AttachmentEditorSurface: View {
             }
             host.paste = { pasteboard, range in
                 guard selection == session.selectionID else { return false }
+                if session.pasteCopiedMaterials(pasteboard, at: range, into: part, selection: selection) { return true }
                 if interactions.pasteTicket(from: pasteboard, at: range) { return true }
                 guard let files = VaultPasteboard.attachments(from: pasteboard) else { return false }
                 session.startPaste(files, at: range, into: part, selection: selection)
@@ -148,10 +154,33 @@ private struct AttachmentEditorSurface: View {
                 session.startPaste(files, at: range, into: part, selection: selection)
                 return true
             }
-            host.dropObject = { sender, range in interactions.drop(sender, at: range) }
+            host.dropObject = { sender, range in
+                let board = sender.draggingPasteboard
+                if board.availableType(from: [AttachmentClipboard.materialCopyType]) != nil {
+                    return .rejected  // Use Paste or drag directly from the materials list.
+                }
+                return interactions.drop(sender, at: range)
+            }
         }
+        host.dropReference = MarkdownReferenceDrop(type: AttachmentClipboard.materialDragType,
+            prefersBlock: { sender in
+                guard saved == nil else { return nil }
+                return materialDrag(sender, into: part, selection: selection).map { MaterialLinkEdit.prefersBlock($0.assets) }
+            }, perform: { sender, landing in
+                guard saved == nil, let payload = materialDrag(sender, into: part, selection: selection) else { return false }
+                return session.insertMaterials(payload.assets, into: part, selection: selection, landing: landing)
+            })
         view.standardHost = host
         return view
+    }
+
+    private func materialDrag(_ sender: NSDraggingInfo, into part: VaultDocument, selection: UUID) -> MaterialDragPayload? {
+        guard session.mayInsertMaterials(into: part, selection: selection), let vault = session.store, let demand = session.demand,
+              let list = sender.draggingSource as? MaterialTableView,
+              let payload = list.payload(on: sender.draggingPasteboard),
+              payload.vaultRoot == vault.root, payload.project == demand.project,
+              payload.selection == selection else { return nil }
+        return payload
     }
 }
 struct NativePromptHighlight: SyntaxHighlighter {

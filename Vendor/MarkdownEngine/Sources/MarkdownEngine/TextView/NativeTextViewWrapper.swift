@@ -975,6 +975,10 @@ public struct NativeTextViewWrapper: NSViewRepresentable {
     /// different screen — and that is the only moment left to record where the
     /// reader was; the coordinator's own offsets die with it.
     public static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        if let editor = nsView.nativeTextView {
+            editor.standardHost?.unmounted?(editor)
+            editor.clearReferenceDropMarker()
+        }
         // A restore still pending means the reader was never put back where they
         // were — recording the current offset would overwrite the good one with
         // the mid-load position.

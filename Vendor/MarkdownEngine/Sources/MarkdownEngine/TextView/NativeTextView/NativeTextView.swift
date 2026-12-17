@@ -40,7 +40,16 @@ final class NativeTextView: NSTextView {
     var linkClickDidFire = false
     var linkClickDidNavigate = false
 
-    var standardHost: MarkdownEditorHost?
+    var standardHost: MarkdownEditorHost? {
+        didSet {
+            guard oldValue?.dropReference?.type != standardHost?.dropReference?.type else { return }
+            clearReferenceDropMarker()
+            updateDragTypeRegistration()
+            (superview as? NativeTextViewContainer)?.updateFileDropRegistration()
+        }
+    }
+    var referenceDropMarker: ReferenceDropMarker?
+    var referenceDragScrollTime: TimeInterval = 0
     let objects = MarkdownObjectState()
 
     override func keyDown(with event: NSEvent) {

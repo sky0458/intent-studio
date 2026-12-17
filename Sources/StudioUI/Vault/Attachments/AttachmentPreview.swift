@@ -167,9 +167,20 @@ struct PreviewTable: Sendable {
     }
 }
 
+@MainActor
+struct AttachmentPreviewContext {
+    let vault: VaultStore
+    let demand: VaultDemand
+    let current: () -> Bool
+    let reveal: (MarkdownReference) -> Void
+    let open: (MarkdownReference) -> Void
+    let copy: (MarkdownLinkEvent, Bool) -> Void
+    let error: (String) -> Void
+}
+
 struct AttachmentPreview: View {
     let request: AttachmentPreviewRequest
-    let controller: AttachmentInteraction
+    let context: AttachmentPreviewContext
     @Environment(\.dismiss) private var dismiss
     @State private var index: Int
     @State private var content: AttachmentPreviewContent?
@@ -182,9 +193,19 @@ struct AttachmentPreview: View {
     @State private var fullscreen: StillFullscreenWindow?
     @State private var copyTask: Task<Void, Never>?
 
-    init(request: AttachmentPreviewRequest, controller: AttachmentInteraction) {
-        self.request = request; self.controller = controller
+    init(request: AttachmentPreviewRequest, context: AttachmentPreviewContext) {
+        self.request = request; self.context = context
         _index = State(initialValue: request.start)
+    }
+
+    init(request: AttachmentPreviewRequest, controller: AttachmentInteraction) {
+        let selection = controller.selection
+        self.init(request: request, context: .init(vault: controller.vault, demand: controller.demand,
+            current: { [weak controller] in controller?.current == true },
+            reveal: { [weak controller] in controller?.session?.revealMarkdown($0, selection: selection) },
+            open: { [weak controller] in controller?.session?.openMarkdown($0, selection: selection) },
+            copy: { [weak controller] link, images in controller?.copy([link], board: .general, images: images) },
+            error: { [weak controller] in controller?.session?.error = $0 }))
     }
 
     private var link: MarkdownLinkEvent { request.links[index] }
@@ -221,19 +242,19 @@ struct AttachmentPreview: View {
             stage.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack {
-                Button("在 Finder 中显示") { controller.session?.revealMarkdown(link.reference, selection: controller.selection) }
-                Button("打开原件") { controller.session?.openMarkdown(link.reference, selection: controller.selection) }
+                Button("在 Finder 中显示") { context.reveal(link.reference) }
+                Button("打开原件") { context.open(link.reference) }
                 Spacer()
                 if link.image {
-                    Button("复制原图") { controller.copy([link], board: .general) }.disabled(facts == nil)
+                    Button("复制原图") { context.copy(link, true) }.disabled(facts == nil)
                 }
-                Button("复制原始文件") { controller.copy([link], board: .general, images: false) }.disabled(facts == nil)
+                Button("复制原始文件") { context.copy(link, false) }.disabled(facts == nil)
             }.padding(10).background(Color.rail)
         }.frame(minWidth: 590, idealWidth: 820, minHeight: 410, idealHeight: 650)
             .task(id: index) {
                 copyTask?.cancel()
                 content = nil; facts = nil; error = nil; fit = true; zoom = 1; pan = .zero
-                let reference = link.reference, vault = controller.vault, demand = controller.demand
+                let reference = link.reference, vault = context.vault, demand = context.demand
                 let work = Task.detached {
                     let info = try vault.attachmentInfo(reference, demand: demand)
                     let content = try AttachmentPreviewProvider.load(info, reference: reference, vault: vault, demand: demand)
@@ -241,11 +262,11 @@ struct AttachmentPreview: View {
                 }
                 do {
                     let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-                    guard !Task.isCancelled, controller.current else { return }
+                    guard !Task.isCancelled, context.current() else { return }
                     facts = result.0; content = result.1
                 } catch is CancellationError {}
                 catch {
-                    guard !Task.isCancelled, controller.current else { return }
+                    guard !Task.isCancelled, context.current() else { return }
                     self.error = error.localizedDescription
                 }
             }
@@ -292,7 +313,7 @@ struct AttachmentPreview: View {
     }
 
     private func copyText() {
-        let vault = controller.vault, demand = controller.demand, reference = link.reference
+        let vault = context.vault, demand = context.demand, reference = link.reference
         let board = NSPasteboard.general, revision = board.changeCount
         copyTask?.cancel()
         copyTask = Task {
@@ -301,10 +322,10 @@ struct AttachmentPreview: View {
             }
             do {
                 let text = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-                guard !Task.isCancelled, controller.current, board.changeCount == revision else { return }
+                guard !Task.isCancelled, context.current(), board.changeCount == revision else { return }
                 AttachmentClipboard.copyText(text, to: board)
             } catch is CancellationError {}
-            catch { if !Task.isCancelled, controller.current { controller.session?.error = error.localizedDescription } }
+            catch { if !Task.isCancelled, context.current() { context.error(error.localizedDescription) } }
         }
     }
 }

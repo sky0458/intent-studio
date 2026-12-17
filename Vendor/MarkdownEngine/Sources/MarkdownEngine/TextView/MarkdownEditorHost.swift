@@ -23,6 +23,25 @@ public struct MarkdownSourceSelection: Sendable {
     }
 }
 
+/// A host-defined reference transfer, not an external file import.
+public struct MarkdownReferenceLanding: Equatable, Sendable {
+    public let index: Int
+    public let block: Bool
+    public init(index: Int, block: Bool) { self.index = index; self.block = block }
+}
+
+@MainActor public struct MarkdownReferenceDrop {
+    public let type: NSPasteboard.PasteboardType
+    /// nil rejects the transfer. A true value proposes a separate Markdown block.
+    public let prefersBlock: (NSDraggingInfo) -> Bool?
+    public let perform: (NSDraggingInfo, MarkdownReferenceLanding) -> Bool
+
+    public init(type: NSPasteboard.PasteboardType, prefersBlock: @escaping (NSDraggingInfo) -> Bool?,
+                perform: @escaping (NSDraggingInfo, MarkdownReferenceLanding) -> Bool) {
+        self.type = type; self.prefersBlock = prefersBlock; self.perform = perform
+    }
+}
+
 /// UTF-16 offsets match the original Markdown backing the single NSTextView.
 @MainActor public struct MarkdownEditorHost {
     public var accessibilityIdentifier: String?
@@ -36,8 +55,10 @@ public struct MarkdownSourceSelection: Sendable {
     public var drop: (([URL], NSRange) -> Bool)?
     public var dropImage: ((NSPasteboard, NSRange) -> Bool)?
     public var dropObject: ((NSDraggingInfo, NSRange) -> MarkdownObjectDrop)?
+    public var dropReference: MarkdownReferenceDrop?
     public var objects: MarkdownObjectHost?
     public var mounted: ((NSTextView) -> Void)?
+    public var unmounted: ((NSTextView) -> Void)?
 
     public init() {}
 }
