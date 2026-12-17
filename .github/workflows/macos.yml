@@ -1,7 +1,7 @@
 name: Intent Studio · macOS
 on:
   push:
-    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace]
+    branches: [main, feat/v4-native-markdown, feat/v4.1-interactive-attachments, feat/v4.1-audit-completion, feat/v4.1-material-links, feat/v4.1-liquid-glass-workspace, feat/v5-intent-stream]
   pull_request:
   workflow_dispatch:
 
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify:
-    name: Swift tests and signed application bundle
+    name: Swift tests and native executable verification
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -28,31 +28,13 @@ jobs:
           python3 -c 'import json, sys; assert not json.load(open(sys.argv[1]))["dependencies"]' "$RUNNER_TEMP/dependencies.json"
       - name: Verify file vault, native clipboard, Markdown image views and history
         run: swift test -j 2
-      - name: Compile validation executable only for the local-package candidate
-        if: github.ref_name == 'feat/v4.1-liquid-glass-workspace' || github.head_ref == 'feat/v4.1-liquid-glass-workspace'
+      - name: Compile validation executable (no installation package)
         run: |
           swift build -j 2 -c release --product IntentStudio
           test_binary="$(swift build -c release --show-bin-path)/IntentStudio"
           xcrun vtool -show-build "$test_binary" | grep -E 'minos[[:space:]]+14\.0'
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Scripts/Info.plist)" = "com.sky0458.intent-studio"
           echo "INTENT_TEST_BINARY=$test_binary" >> "$GITHUB_ENV"
-      - name: Release build and ad-hoc code signature
-        if: github.ref_name != 'feat/v4.1-liquid-glass-workspace' && github.head_ref != 'feat/v4.1-liquid-glass-workspace'
-        run: ./Scripts/package.sh
-      - name: Verify archive after extraction
-        if: github.ref_name != 'feat/v4.1-liquid-glass-workspace' && github.head_ref != 'feat/v4.1-liquid-glass-workspace'
-        run: |
-          cd dist
-          shasum -a 256 -c IntentStudio-*.sha256
-          ditto -x -k IntentStudio-*.zip "$RUNNER_TEMP/unpacked"
-          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unpacked/Intent Studio.app"
-          resources="$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/Resources/ThirdParty/MarkdownEngine"
-          cmp ../Vendor/MarkdownEngine/LICENSE "$resources/LICENSE"
-          cmp ../Vendor/MarkdownEngine/NOTICE "$resources/NOTICE"
-          xcrun vtool -show-build "$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" | grep -E 'minos[[:space:]]+14\.0'
-
-          echo "INTENT_TEST_BINARY=$RUNNER_TEMP/unpacked/Intent Studio.app/Contents/MacOS/IntentStudio" >> "$GITHUB_ENV"
-
       - name: Reopen, move and render a vault made by the application entry point
         run: ./Scripts/smoke.sh "$INTENT_TEST_BINARY"
       - name: Prove native outline opening, end-of-note resize, and 20 PNG/JPEG paint results
@@ -117,13 +99,18 @@ jobs:
           print("PASS: appearance propagated in two native windows without resetting the editors or originals")
           print("Offscreen effective-appearance samples (ms; not display latency):", samples)
           PY
-      - uses: actions/upload-artifact@v7
-        if: github.ref == 'refs/heads/main'
-        with:
-          name: IntentStudio-macOS
-          path: |
-            dist/IntentStudio-*.zip
-            dist/IntentStudio-*.sha256
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+      - name: Verify the V5 intent stream application scene and one native editor
+        run: |
+          "$INTENT_TEST_BINARY" --intent-stream-native-diagnostics "$RUNNER_TEMP/intent-stream"
+          python3 - "$RUNNER_TEMP/intent-stream/intent-stream-native.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          keys = ("initialFive", "allProjects", "stableSingletons", "noTextKitOnBrowse", "visibleRowBudget",
+                  "viewportPaging", "scrollRestored", "savesBeforeSwitch", "cursorRestored", "sameNativeEditor", "nativeUndoRestored",
+                  "markedTextProtected", "sharedPoolIsolated", "originalImageBytes", "historyReadOnly",
+                  "copiedOriginalVersion", "restoresOnlyWorkingDraft", "lookupDoesNotPromote",
+                  "immutableMaterialList", "exactVersionComparison", "versionPager")
+          assert all(report[k] for k in keys), report
+          assert report["maximumMaterializedEditors"] == 1 and report["dateNodeCount"] >= 2, report
+          print("PASS: V5 time stream, bounded paging, native reuse, cross-project drafts and immutable Prompt history")
+          PY

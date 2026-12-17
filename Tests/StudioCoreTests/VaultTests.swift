@@ -218,7 +218,7 @@ private final class VaultFixture {
     }
     #expect(try f.store.read(.requirement, of: f.item) == text)
     #expect(!fm.fileExists(atPath: folder.appending(path: "Prompt 版本").path))
-    #expect(Set(try fm.contentsOfDirectory(atPath: folder.path)) == ["需求.md", "Prompt.md"])
+    #expect(Set(try fm.contentsOfDirectory(atPath: folder.path)) == ["需求.md", "Prompt.md", ".intent-id"])
 }
 
 @Test func realContainerHintsWinOverGenericSuffixAndInventoryNeverReclassifiesOnDisk() throws {

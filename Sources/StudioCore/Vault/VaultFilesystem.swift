@@ -87,14 +87,25 @@ final class VaultDirectory {
         }
     }
 
-    func regularFileSize(_ name: String) throws -> Int64? {
+    func entryStat(_ name: String) throws -> stat? {
         precondition(Self.isComponent(name))
         var info = stat()
         if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT { return nil }
             throw VaultError.system("读取文件信息「\(name)」", errno)
         }
-        return info.st_mode & S_IFMT == S_IFREG && info.st_size >= 0 ? info.st_size : nil
+        return info
+    }
+
+    func regularFileSize(_ name: String) throws -> Int64? {
+        guard let info = try entryStat(name), info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0 else { return nil }
+        return info.st_size
+    }
+
+    func prefix(_ name: String, upTo limit: Int) throws -> Data {
+        let file = try reader(name)
+        defer { try? file.close() }
+        return try file.read(upToCount: limit) ?? Data()
     }
 
     func names() throws -> [String] {
@@ -171,6 +182,7 @@ final class VaultDirectory {
         let limit = 16 * 1_024 * 1_024
         var data = Data()
         while let chunk = try file.read(upToCount: 1_048_576), !chunk.isEmpty {
+            try Task.checkCancellation()
             guard data.count + chunk.count <= limit else { throw VaultError.tooLarge }
             data.append(chunk)
         }

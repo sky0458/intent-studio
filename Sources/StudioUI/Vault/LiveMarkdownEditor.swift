@@ -47,7 +47,8 @@ struct LiveMarkdownEditor: View {
 
     var body: some View {
         let selection = model.selectionID
-        let id = selection.uuidString + ":" + part.rawValue + (history.map { ":V\($0.version.number)" } ?? "")
+        let id = model.streamDocumentID(part, history: history?.version) ??
+            (selection.uuidString + ":" + part.rawValue + (history.map { ":V\($0.version.number)" } ?? ""))
         if let vault = model.store, let demand = model.demand {
             AttachmentEditorSurface(part: part, history: history, selection: selection, id: id,
                                     vault: vault, demand: demand, session: model).id(id)
@@ -115,7 +116,7 @@ private struct AttachmentEditorSurface: View {
                 session.edit(source, in: part)
             }),
             configuration: config, fontName: NSFont.systemFont(ofSize: 14).fontName, fontSize: 14,
-            documentId: id, isEditable: mode != .reading && session.importing != part,
+            documentId: id, parkingKey: session.usesIntentStream ? session.streamEditorKey : nil, isEditable: mode != .reading && session.importing != part,
             fileDrop: EditorFileDrop(action: { _, _ in mode == .reading ? .refuse : .insert },
                                      markdown: { _ in nil }, handOff: { _ in })
         )
@@ -124,12 +125,16 @@ private struct AttachmentEditorSurface: View {
         host.accessibilityLabel = label
         host.mounted = { view in
             interactions.mount(view)
-            if saved == nil { session.mountMaterialEditor(view, in: part, selection: selection) }
+            if saved == nil || session.usesIntentStream { session.mountMaterialEditor(view, in: part, selection: selection) }
         }
         host.objects = interactions.routing()
-        if saved == nil {
+        if saved == nil || session.usesIntentStream {
             host.unmounted = { session.unmountMaterialEditor($0, in: part, selection: selection) }
-            host.selection = MarkdownSourceSelection(serial: buffer.caretRequest, range: buffer.caret)
+        }
+        if saved == nil {
+            if !session.usesIntentStream || buffer.explicitCaret {
+                host.selection = MarkdownSourceSelection(serial: buffer.caretRequest, range: buffer.caret)
+            }
             host.sourceEdit = buffer.nativeEdit
             host.focusSerial = session.requestedEditorFocus == part ? session.editorRevealSerial : 0
             host.selected = { range in

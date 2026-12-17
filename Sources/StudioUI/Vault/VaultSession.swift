@@ -39,10 +39,21 @@ struct EditorBuffer {
     var caretRequest = 0
     var hasCaret = false
     var nativeEdit: MarkdownSourceEdit?
+    var explicitCaret = false
 }
 
 @MainActor @Observable
 public final class VaultSession {
+    let usesIntentStream: Bool
+    let streamEditorKey = "intent-stream-editor:" + UUID().uuidString
+    private(set) var streamRevision = 0
+    private(set) var streamMaterialShelf = false
+    private(set) var streamMaterialLoading = false
+    @ObservationIgnored private var streamMaterialsTask: Task<Void, Never>?
+    @ObservationIgnored private var streamPinnedReference: String?
+    @ObservationIgnored private var streamLibraryGeneration = UUID()
+    @ObservationIgnored private var streamDocumentIdentities: [VaultDemand: String] = [:]
+
     private(set) var store: VaultStore?
     private(set) var tree: [VaultProjectTree] = []
     private(set) var projectID: String?
@@ -94,12 +105,13 @@ public final class VaultSession {
     private static let layoutKey = "intent-studio.vault-layout-v1"
     private static let materialTargetKey = "intent-studio.material-target"
 
-    public convenience init(root: URL? = nil, preferences: Bool = true) {
-        self.init(root: root, defaults: preferences ? .standard : nil)
+    public convenience init(root: URL? = nil, preferences: Bool = true, intentStream: Bool = false) {
+        self.init(root: root, defaults: preferences ? .standard : nil, intentStream: intentStream)
     }
 
-    init(root: URL? = nil, defaults: UserDefaults?) {
+    init(root: URL? = nil, defaults: UserDefaults?, intentStream: Bool = false) {
         self.defaults = defaults
+        usesIntentStream = intentStream
         if let target = defaults?.string(forKey: Self.materialTargetKey).flatMap(VaultDocument.init(rawValue:)) {
             lastMaterialTarget = target
         }
@@ -180,6 +192,15 @@ public final class VaultSession {
         try ensureIdle()
         try flush()
         let vault = try VaultStore(root: location)
+        if usesIntentStream {
+            store = vault
+            tree = []
+            streamDocumentIdentities.removeAll(keepingCapacity: true)
+            streamLibraryGeneration = UUID()
+            unselect(project: nil)
+            defaults?.set(vault.root.path, forKey: Self.rootKey)
+            return
+        }
         let inventory = try Self.scan(vault)
         let last = defaults?.stringArray(forKey: Self.locationKey) ?? []
         let selected = last.count == 3 && last[0] == vault.root.path
@@ -238,7 +259,13 @@ public final class VaultSession {
         guard let store else { throw VaultError.missingLibrary }
         if demand == item { return }
         try flush()
-        let current = try Self.load(item, from: store)
+        let current: LoadedDemand
+        if usesIntentStream {
+            let values = try VaultDocument.allCases.map { ($0, try store.read($0, of: item)) }
+            current = .init(text: Dictionary(uniqueKeysWithValues: values), versions: [])
+        } else {
+            current = try Self.load(item, from: store)
+        }
         unselect(project: item.project)
         install(item, current)
         defaults?.set([store.root.path, item.project, item.name], forKey: Self.locationKey)
@@ -308,6 +335,9 @@ public final class VaultSession {
         saveTasks[part] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(360))
             guard !Task.isCancelled, let self, self.progress == nil else { return }
+            // This is the pending autosave itself. Detach it before flush
+            // cancels any queued timer, or cancellable vault reads abort.
+            self.saveTasks.removeValue(forKey: part)
             self.perform { try self.flush(part) }
         }
     }
@@ -321,6 +351,7 @@ public final class VaultSession {
         guard var current = storedBuffer(part) else { return }
         setCaret(range, in: part)
         current.caret = range
+        current.explicitCaret = true
         current.caretRequest += 1
         storeBuffer(current, in: part)
     }
@@ -358,6 +389,7 @@ public final class VaultSession {
             current.baseline = try store.save(current.text, to: part, of: demand, expecting: shown)
             current.dirty = false
             storeBuffer(current, in: part)
+            if usesIntentStream, current.baseline != shown { streamRevision &+= 1 }
         } catch {
             errorDocument = part
             throw error
@@ -385,6 +417,8 @@ public final class VaultSession {
     private func apply(_ data: VaultText, to part: VaultDocument, selection: NSRange = NSRange(location: 0, length: 0)) {
         saveTasks.removeValue(forKey: part)?.cancel()
         var current = storedBuffer(part) ?? EditorBuffer()
+        current.explicitCaret = (current.baseline != nil && (current.hasCaret || nativeSelections[part] != nil))
+            || selection.location > 0 || selection.length > 0
         current.baseline = data
         current.nativeEdit = nil
         if !current.text.utf8.elementsEqual(data.value.utf8) { current.revision &+= 1 }
@@ -409,6 +443,10 @@ public final class VaultSession {
         materialInsertTask?.cancel(); materialInsertTask = nil
         materialCopyTask?.cancel(); materialCopyTask = nil
         materialLocateTask?.cancel(); materialLocateTask = nil
+        streamMaterialsTask?.cancel(); streamMaterialsTask = nil
+        streamPinnedReference = nil
+        streamMaterialShelf = false
+        streamMaterialLoading = false
         materialSelection = []
         materialReveal = nil
         materialPreview = nil
@@ -461,6 +499,10 @@ public final class VaultSession {
     func stopPreview() { preview = nil }
 
     func loadAttachments() {
+        if usesIntentStream {
+            reloadStreamMaterials()
+            return
+        }
         guard progress == nil, let project, let store, demand != nil else { return }
         do {
             let materials = try store.materials(in: project.name)
@@ -493,7 +535,8 @@ public final class VaultSession {
         guard let store else { throw VaultError.missingLibrary }
         try flush()
         _ = try store.setAttachmentDirectory(relative, for: project)
-        tree = try Self.scan(store)
+        if usesIntentStream { refreshStreamProjects(try store.projects()) }
+        else { tree = try Self.scan(store) }
         loadAttachments()
         notify("新附件将保存到「\(relative)」，旧链接未更改")
     }
@@ -511,6 +554,10 @@ public final class VaultSession {
             }.value
             guard self.store === store, selectionID == captured else { return }
             applyAttachment(value, previous: shown, to: part)
+            if usesIntentStream {
+                streamRevision &+= value.insertedLinks > 0 ? 1 : 0
+                try await recordStreamLinks(value.assets, into: demand, on: store)
+            }
             loadAttachments()
             notify(value.insertedLinks == 0 ? "已复用附件；\(part.title)已有相同链接" : "已在\(part.title)插入 \(value.insertedLinks) 个附件链接")
         } catch {
@@ -677,6 +724,7 @@ extension VaultSession {
 
     func mayInsertMaterials(into part: VaultDocument, selection: UUID) -> Bool {
         selectionID == selection && demand != nil && progress == nil && editorMode(part) != .reading
+            && (!usesIntentStream || part != .prompt || preview == nil)
     }
 
     func mountMaterialEditor(_ view: NSTextView, in part: VaultDocument, selection: UUID) {
@@ -759,6 +807,7 @@ extension VaultSession {
                     editor.window?.makeFirstResponder(editor)
                     editor.scrollRangeToVisible(editor.selectedRange())
                     notify("已在\(part.materialTargetName)插入 \(edit.count) 个引用，原件未复制")
+                    if usesIntentStream { try await recordStreamLinks(assets, into: demand, on: store) }
                 } else { notify("编辑区拒绝了这次插入，原件未变。") }
             } catch is CancellationError {}
             catch {
@@ -802,7 +851,12 @@ extension VaultSession {
         // Native object paste preserves the source spelling. On the material
         // shelf use the canonical relative link instead.
         if type == AttachmentClipboard.privateType && !includeEditorCopies { return false }
-        let files = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
+        let known: [VaultAttachment]
+        if usesIntentStream {
+            let patterns = ticket.references.compactMap { VaultMarkdownPath.referenceID($0.href) }
+            known = (try? store.streamMaterials(of: demand, alsoReferenced: patterns).map(\.attachment)) ?? []
+        } else { known = assets }
+        let files = Dictionary(uniqueKeysWithValues: known.map { ($0.id, $0) })
         let chosen = ticket.references.compactMap { VaultMarkdownPath.referenceID($0.href).flatMap { files[$0] } }
         guard chosen.count == ticket.references.count, !chosen.isEmpty,
               let landing = MarkdownEditorAccess.referenceLanding(in: editor, at: NSMaxRange(range),
@@ -838,6 +892,10 @@ extension VaultSession {
                     importing = nil; progress = nil; return
                 }
                 applyAttachment(result, previous: shown, to: part)
+                if usesIntentStream {
+                    streamRevision &+= result.insertedLinks > 0 ? 1 : 0
+                    try await recordStreamLinks(result.assets, into: request.destination, on: store)
+                }
                 notify(result.insertedLinks == 0 ? "已有相同附件引用；没有重复导入。" : "已导入并链接 \(result.insertedLinks) 项材料")
             } catch is CancellationError {}
             catch { errorDocument = part; self.error = error.localizedDescription }
@@ -927,6 +985,12 @@ extension VaultSession {
             do {
                 let asset = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 guard !Task.isCancelled, let self, self.store === store, selectionID == selection else { return }
+                if usesIntentStream, !assets.contains(asset) {
+                    streamPinnedReference = asset.id
+                    setStreamShelf(true)
+                    materialReveal = .init(assetID: asset.id)
+                    return
+                }
                 if !assets.contains(asset) { loadAttachments() }
                 guard assets.contains(asset) else { throw VaultError.missing }
                 if let selectedGroup, selectedGroup != asset.group { self.selectedGroup = nil }
@@ -937,6 +1001,177 @@ extension VaultSession {
             } catch is CancellationError {}
             catch { if !Task.isCancelled, self?.selectionID == selection { self?.error = error.localizedDescription } }
         }
+    }
+
+    /// V5 delegates physical storage to the same CAS Session, but never loads
+    /// the old project tree, history lists or project-wide materials on boot.
+    func refreshStreamProjects(_ projects: [VaultProject]) {
+        guard usesIntentStream else { return }
+        tree = projects.map { .init(project: $0, demands: []) }
+    }
+
+    func prepareToLeaveStream() throws {
+        try ensureIdle()
+        if materialEditors.values.flatMap({ $0 }).contains(where: { $0.view?.hasMarkedText() == true }) {
+            throw VaultError.invalid("请先完成或取消输入法组字，再切换需求。")
+        }
+        try flush()
+    }
+
+    var streamMountedEditorCount: Int {
+        materialEditors.values.flatMap { $0 }.filter { $0.view?.window != nil }.count
+    }
+
+    func selectStream(_ entry: VaultStreamEntry, reading staged: [VaultDocument: VaultText]) throws {
+        try prepareToLeaveStream()
+        if demand == entry.demand { return }
+        unselect(project: entry.demand.project)
+        // Only the active semantic identity is required by SwiftUI. The parked
+        // native view owns an independent, bounded per-document undo store.
+        bindStreamID(entry)
+        install(entry.demand, .init(text: staged, versions: []))
+        focused = .prompt
+        lastMaterialTarget = .prompt
+    }
+
+    func bindStreamID(_ entry: VaultStreamEntry) {
+        streamDocumentIdentities.removeAll(keepingCapacity: true)
+        streamDocumentIdentities[entry.demand] = entry.id
+    }
+
+    func clearStreamSelection() throws {
+        try prepareToLeaveStream()
+        unselect(project: nil)
+    }
+
+    func streamDocumentID(_ part: VaultDocument, history: PromptVersion?) -> String? {
+        guard usesIntentStream, let store, let demand else { return nil }
+        let identity = streamDocumentIdentities[demand] ?? (demand.project + "/" + demand.name)
+        return streamLibraryGeneration.uuidString + "|" + store.root.path + "|" + identity + "|" + part.rawValue +
+            (history.map { "|V" + String($0.number) + "|" + $0.sha256 } ?? "")
+    }
+
+    func focusStreamEditor(_ part: VaultDocument) {
+        focus(part)
+        if preview == nil { lastMaterialTarget = part }
+        requestedEditorFocus = part
+        editorRevealSerial &+= 1
+    }
+
+    func showStreamHistory(_ version: PromptVersion, _ text: VaultText) {
+        preview = .init(version: version, text: text)
+    }
+
+    func saveStreamVersion() async throws -> PromptVersion {
+        try ensureIdle()
+        guard let store, let demand else { throw VaultError.missing }
+        try prepareToLeaveStream()
+        guard let saved = buffer(.prompt).baseline else { throw VaultError.missing }
+        let body = buffer(.requirement).text
+        let prompt = saved.value
+        let selection = selectionID
+        progress = "正在保存 Prompt 版本"
+        defer {
+            progress = nil
+            if selectionID == selection { perform { try flush() } }
+        }
+        let task = Task.detached(priority: .userInitiated) {
+            let paths = StreamReferences.from([body, prompt])
+            return try store.savePromptVersion(of: demand, expecting: saved, streamReferences: paths)
+        }
+        let version = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        guard selectionID == selection else { return version }
+        streamRevision &+= 1
+        notify("已保存 Prompt V\(version.number)")
+        return version
+    }
+
+    func restoreStreamHistory(_ history: PromptReading) throws {
+        try prepareToLeaveStream()
+        let saved = buffer(.prompt).baseline
+        let old = saved?.value
+        preview = history
+        try usePreview()
+        if old != buffer(.prompt).baseline?.value { streamRevision &+= 1 }
+    }
+
+    func setStreamShelf(_ visible: Bool) {
+        guard usesIntentStream, streamMaterialShelf != visible else { return }
+        streamMaterialShelf = visible
+        if visible { reloadStreamMaterials() }
+        else {
+            streamMaterialsTask?.cancel(); streamMaterialsTask = nil
+            streamMaterialLoading = false
+            streamPinnedReference = nil
+            materialReveal = nil
+        }
+    }
+
+    private func reloadStreamMaterials() {
+        guard streamMaterialShelf, progress == nil, let store, let demand else { return }
+        streamMaterialsTask?.cancel()
+        let selection = selectionID
+        let sources = [buffer(.prompt).text, buffer(.requirement).text] + (preview.map { [$0.text.value] } ?? [])
+        let pinned = streamPinnedReference
+        streamMaterialLoading = true
+        materialProblem = nil
+        streamMaterialsTask = Task { [weak self] in
+            let work = Task.detached(priority: .userInitiated) {
+                let refs = StreamReferences.from(sources) + (pinned.map { [$0] } ?? [])
+                return try store.streamMaterials(of: demand, alsoReferenced: refs)
+            }
+            do {
+                let found = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                guard !Task.isCancelled, let self, selectionID == selection, streamMaterialShelf else { return }
+                assets = found.map(\.attachment)
+                materialSizes = Dictionary(uniqueKeysWithValues: found.map { ($0.id, $0.bytes) })
+                streamMaterialLoading = false
+                if let selectedGroup, !assets.contains(where: { $0.group == selectedGroup }) { self.selectedGroup = nil }
+                if let pinned, assets.contains(where: { $0.id == pinned }) {
+                    self.selectedGroup = nil
+                    materialSearch = ""
+                    chooseMaterials([pinned])
+                    materialReveal = .init(assetID: pinned)
+                } else { chooseMaterials(materialSelection) }
+            } catch is CancellationError {}
+            catch {
+                guard !Task.isCancelled, let self, selectionID == selection, streamMaterialShelf else { return }
+                assets = []
+                materialSizes = [:]
+                materialProblem = error.localizedDescription
+                streamMaterialLoading = false
+            }
+        }
+    }
+
+    func importIntoStreamShelf(_ items: [VaultImport], selection: UUID) async throws {
+        guard usesIntentStream, selection == selectionID, let store, let demand else { return }
+        try ensureIdle()
+        progress = "正在验证并保存原始材料"
+        defer {
+            progress = nil
+            if selection == selectionID { reloadStreamMaterials(); perform { try flush() } }
+        }
+        let before = try? store.streamEntry(for: demand).modified
+        let work = Task.detached(priority: .userInitiated) { try store.importStreamMaterials(items, into: demand) }
+        let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        guard !Task.isCancelled, selection == selectionID else { return }
+        if before != (try? store.streamEntry(for: demand).modified) { streamRevision &+= 1 }
+        notify("已入池 \(result.count) 项，未改动工作稿")
+    }
+
+    func includeInStreamShelf(_ assets: [VaultAttachment], selection: UUID) async throws {
+        guard usesIntentStream, selection == selectionID, let store, let demand else { return }
+        try ensureIdle()
+        try await recordStreamLinks(assets, into: demand, on: store)
+        if selection == selectionID { reloadStreamMaterials() }
+    }
+
+    private func recordStreamLinks(_ assets: [VaultAttachment], into item: VaultDemand, on store: VaultStore) async throws {
+        guard !assets.isEmpty else { return }
+        let worker = Task.detached(priority: .userInitiated) { try store.includeStreamMaterials(assets, in: item) }
+        let count = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        if count > 0, self.store === store, demand == item { streamRevision &+= 1 }
     }
 
     func materialPreviewContext(_ state: MaterialPreviewState) -> AttachmentPreviewContext? {

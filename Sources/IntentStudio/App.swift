@@ -56,12 +56,12 @@ struct IntentStudioApp: App {
         if let index = args.firstIndex(of: "--vault"), args.indices.contains(index + 1) {
             root = URL(filePath: args[index + 1], directoryHint: .isDirectory)
         } else { root = nil }
-        workspace = VaultSession(root: root, preferences: root == nil)
+        workspace = VaultSession(root: root, preferences: root == nil, intentStream: true)
     }
 
     var body: some Scene {
         Window("Intent Studio", id: "studio") {
-            VaultWindow(session: workspace, theme: theme).onAppear {
+            IntentStreamWindow(session: workspace, theme: theme).onAppear {
                 delegate.session = workspace
                 theme.applyToApplication()
             }
@@ -74,7 +74,7 @@ struct IntentStudioApp: App {
                     StudioAppearanceCommand(manager: theme)
                 }
                 CommandGroup(after: .saveItem) {
-                    Button("保存两个工作稿") { workspace.saveWorkingFiles() }.keyboardShortcut("s")
+                    Button("保存工作稿") { workspace.saveWorkingFiles() }.keyboardShortcut("s")
                 }
             }
         Settings { IntentStudioPreferences(theme: theme) }

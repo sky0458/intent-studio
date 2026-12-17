@@ -7,6 +7,9 @@ import StudioCore
 public enum VaultCommand {
     public static func run(_ args: [String]) async throws -> Bool {
         switch args.first {
+        case "--intent-stream-native-diagnostics":
+            guard args.count == 2 else { throw VaultError.invalid("--intent-stream-native-diagnostics <不存在的目录>") }
+            _ = try await NativeIntentStreamDiagnostics.run(in: URL(filePath: args[1], directoryHint: .isDirectory))
         case "--glass-workspace-native-diagnostics":
             guard args.count == 2 else { throw VaultError.invalid("--glass-workspace-native-diagnostics <不存在的目录>") }
             _ = try await NativeThemeDiagnostics.run(in: URL(filePath: args[1], directoryHint: .isDirectory))

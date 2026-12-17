@@ -32,6 +32,7 @@ public enum VaultImport: Sendable {
     case file(URL)
     case png(Data)
     case jpeg(Data)
+    case text(String)
 }
 
 public struct VaultPaste: Sendable {
@@ -108,8 +109,6 @@ extension VaultStore {
         guard !items.isEmpty else { throw VaultError.unsupported("没有可粘贴的图片或文件") }
         return try atRoot(writing: true) { root in
             let project = try Self.projectFolder(demand.project, in: root)
-            let config = try Self.project(project)
-            let path = try VaultPaths.attachments(config.attachmentDirectory)
             let room = try Self.demandFolder(demand, in: root)
             let actual = try Self.read(document, folder: room)
             guard actual.token == previous.token else { throw VaultError.conflict(document.filename) }
@@ -117,44 +116,75 @@ extension VaultStore {
             guard Range(selection, in: actual.value) != nil else {
                 throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
             }
-            let attachmentRoot = try project.directory(path, create: true)
-            var created: [(dir: VaultDirectory, name: String, hash: Data)] = []
-            do {
-                var result = [VaultAttachment]()
-                var inserted = Set<String>()
-                for item in items {
-                    try Task.checkCancellation()
-                    let (group, filename, source) = try Self.input(item)
-                    let folder = try attachmentRoot.directory(group.rawValue, create: true)
-                    var digest = Data()
-                    let stage = try folder.stagedFile { destination in
-                        switch source {
-                        case .file(let file, let before):
-                            defer { try? file.close() }
-                            digest = try VaultPaths.digest(file, copyingTo: destination)
-                            guard try Self.stamp(file) == before else {
-                                throw VaultError.conflict(filename)
-                            }
-                        case .bytes(let data):
-                            try destination.write(contentsOf: data)
-                            digest = VaultPaths.digest(data)
-                        }
-                    }
-                    defer { folder.unlink(stage) }
-                    let publication = try Self.publishAttachment(stage, in: folder, filename: filename, digest: digest)
-                    if publication.created { created.append((folder, publication.name, digest)) }
-                    let reference = Self.attachment(group, path: path, name: publication.name)
-                    if inserted.insert(reference.id).inserted { result.append(reference) }
-                }
+            return try Self.withImportedOriginals(items, project: project) { assets in
+                try Self.insertLinks(assets, at: selection, to: document, folder: room, actual: actual,
+                                     replacingReference: replacingReference)
+            }
+        }
+    }
 
-                return try Self.insertLinks(result, at: selection, to: document, folder: room, actual: actual,
-                                            replacingReference: replacingReference)
-            } catch {
-                for item in created.reversed() where (try? Self.hash(item.name, in: item.dir)) == item.hash {
+    /// The shared pool and a working document are genuinely separate. This
+    /// entry point never writes a Markdown file or creates a Prompt version.
+    public func importStreamMaterials(_ items: [VaultImport], into demand: VaultDemand) throws -> [VaultAttachment] {
+        guard (1...64).contains(items.count) else { throw VaultError.invalid("一次请选择 1–64 项原始材料。") }
+        return try atRoot(writing: true) { root in
+            let project = try Self.projectFolder(demand.project, in: root)
+            let room = try Self.demandFolder(demand, in: root)
+            return try Self.withImportedOriginals(items, project: project, byteBudget: 512 * 1024 * 1024) { assets in
+                _ = try Self.recordStreamMaterials(assets, demandFolder: room, project: project)
+                return assets
+            }
+        }
+    }
+
+    private static func withImportedOriginals<T>(_ items: [VaultImport], project: VaultDirectory,
+                                                 byteBudget: Int64? = nil, _ save: ([VaultAttachment]) throws -> T) throws -> T {
+        let path = try VaultPaths.attachments(Self.project(project).attachmentDirectory)
+        let attachmentRoot = try project.directory(path, create: true)
+        var created: [(dir: VaultDirectory, name: String, identity: PublicationStamp)] = []
+        do {
+            var result = [VaultAttachment]()
+            var inserted = Set<String>()
+            var remaining = byteBudget
+            for item in items {
+                try Task.checkCancellation()
+                let (group, filename, source) = try Self.input(item)
+                if let budget = remaining {
+                    guard source.size >= 0, source.size <= budget else { throw VaultError.invalid("此次材料超过 512 MiB 导入预算。") }
+                    remaining = budget - source.size
+                }
+                let folder = try attachmentRoot.directory(group.rawValue, create: true)
+                var digest = Data()
+                let stage = try folder.stagedFile { destination in
+                    switch source {
+                    case .file(let file, let before):
+                        defer { try? file.close() }
+                        digest = try VaultPaths.digest(file, copyingTo: destination)
+                        guard try Self.stamp(file) == before else { throw VaultError.conflict(filename) }
+                    case .bytes(let data):
+                        try destination.write(contentsOf: data)
+                        digest = VaultPaths.digest(data)
+                    }
+                }
+                defer { folder.unlink(stage) }
+                let publication = try Self.publishAttachment(stage, in: folder, filename: filename, digest: digest)
+                if publication.created, let info = try folder.entryStat(publication.name) {
+                    created.append((folder, publication.name, PublicationStamp(info)))
+                }
+                let reference = Self.attachment(group, path: path, name: publication.name)
+                if inserted.insert(reference.id).inserted { result.append(reference) }
+            }
+            try Task.checkCancellation()
+            return try save(result)
+        } catch {
+            // Cleanup must still work after cooperative cancellation and
+            // must not remove a different original replaced by Finder.
+            for item in created.reversed() {
+                if let info = try? item.dir.entryStat(item.name), item.identity == PublicationStamp(info) {
                     item.dir.unlink(item.name)
                 }
-                throw error
             }
+            throw error
         }
     }
 
@@ -179,7 +209,15 @@ extension VaultStore {
                           editRange: selection, insertion: insertion)
     }
 
-    private enum Source { case file(FileHandle, CopyStamp), bytes(Data) }
+    private enum Source {
+        case file(FileHandle, CopyStamp), bytes(Data)
+        var size: Int64 {
+            switch self {
+            case .file(_, let stamp): stamp.size
+            case .bytes(let data): Int64(data.count)
+            }
+        }
+    }
 
     private static func input(_ value: VaultImport) throws -> (VaultAttachmentGroup, String, Source) {
         switch value {
@@ -194,6 +232,13 @@ extension VaultStore {
             return try raster(data, type: "png", signature: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         case .jpeg(let data):
             return try raster(data, type: "jpg", signature: [0xff, 0xd8, 0xff])
+        case .text(let text):
+            let data = Data(text.utf8)
+            guard !text.trimmed.isEmpty, data.count <= 1024 * 1024, !data.contains(0) else {
+                throw VaultError.invalid("文本材料不能为空或超过 1 MiB。")
+            }
+            let id = VaultPaths.digest(data).prefix(10).map { String(format: "%02x", $0) }.joined()
+            return (.docs, "笔记-\(id).txt", .bytes(data))
         }
     }
 
@@ -220,6 +265,24 @@ extension VaultStore {
             } catch VaultError.collision { continue }
         }
         throw VaultError.collision(filename)
+    }
+
+    private struct PublicationStamp: Equatable {
+        let identity: VaultIdentity
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+        let changedSeconds: Int
+        let changedNanos: Int
+
+        init(_ info: stat) {
+            identity = VaultIdentity(info)
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
     }
 
     private struct CopyStamp: Equatable {

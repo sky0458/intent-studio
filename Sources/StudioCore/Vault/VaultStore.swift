@@ -35,6 +35,7 @@ public struct PromptVersion: Codable, Equatable, Identifiable, Sendable {
     public let created: Date
     public let reason: String
     public let sha256: String
+    public let materials: [VaultStreamMaterialSnapshot]?
     public var id: Int { number }
     var directory: String { Self.directory(number) }
     static func directory(_ number: Int) -> String { "V" + String(format: "%06ld", number) }
@@ -69,14 +70,17 @@ public final class VaultStore: Sendable {
         self.identity = identity
     }
 
-    func atRoot<T>(writing: Bool = false, _ operation: (VaultDirectory) throws -> T) throws -> T {
+    func atRoot<T>(writing: Bool = false, metadataOnly: Bool = false, _ operation: (VaultDirectory) throws -> T) throws -> T {
         let folder: VaultDirectory
         do { folder = try VaultDirectory(root: root) }
         catch VaultError.system(_, let code) where code == ENOENT || code == ENOTDIR || code == ELOOP {
             throw VaultError.missingLibrary
         }
         guard try folder.identity() == identity else { throw VaultError.missingLibrary }
-        try folder.lock(writing: writing)
+        // A one-pass read-only directory index may take time on an external
+        // drive. It uses verified descriptors and per-entry errors rather
+        // than holding a shared lock across the entire vault.
+        if writing || !metadataOnly { try folder.lock(writing: writing) }
         return try operation(folder)
     }
 
@@ -159,11 +163,28 @@ public final class VaultStore: Sendable {
         let name = try VaultPaths.name(title)
         return try atRoot(writing: true) { root in
             let directory = try Self.projectFolder(project, in: root).directory(Self.intentsFolder)
-            return try directory.stageDirectory(as: name) { folder, _ in
-                try folder.write(Data("# \(name)\n\n".utf8), to: VaultDocument.requirement.filename)
-                try folder.write(Data(), to: VaultDocument.prompt.filename)
-                return VaultDemand(project: project, name: name)
+            return try Self.publishDemand(name, project: project, in: directory)
+        }
+    }
+
+    public func createProjectWithDemand(_ project: String, title: String) throws -> VaultDemand {
+        let name = try VaultPaths.name(project)
+        let title = try VaultPaths.name(title)
+        return try atRoot(writing: true) { root in
+            try root.stageDirectory(as: name) { folder, _ in
+                let intents = try folder.directory(Self.intentsFolder, create: true)
+                try folder.write(Self.encode(ProjectFile(Self.defaultAttachmentDirectory)), to: Self.configuration)
+                return try Self.publishDemand(title, project: name, in: intents)
             }
+        }
+    }
+
+    private static func publishDemand(_ title: String, project: String, in intents: VaultDirectory) throws -> VaultDemand {
+        try intents.stageDirectory(as: title) { folder, _ in
+            try folder.write(Data("# \(title)\n\n".utf8), to: VaultDocument.requirement.filename)
+            try folder.write(Data(), to: VaultDocument.prompt.filename)
+            try folder.write(Data(UUID().uuidString.utf8), to: streamIdentifierFile)
+            return VaultDemand(project: project, name: title)
         }
     }
 
@@ -177,18 +198,40 @@ public final class VaultStore: Sendable {
     }
 
     /// This is the only normal operation that creates history. Body and its attachments are never copied.
-    public func savePromptVersion(of demand: VaultDemand, expecting previous: VaultText, reason: String = "") throws -> PromptVersion {
+    public func savePromptVersion(of demand: VaultDemand, expecting previous: VaultText, reason: String = "",
+                                  streamReferences: [String]? = nil) throws -> PromptVersion {
         try atRoot(writing: true) { root in
             let folder = try Self.demandFolder(demand, in: root)
             let prompt = try Self.read(.prompt, folder: folder)
             guard prompt.token == previous.token else { throw VaultError.conflict(VaultDocument.prompt.filename) }
             guard !prompt.value.trimmed.isEmpty else { throw VaultError.invalid("先写下 Prompt 再保存版本。") }
             let directory = try folder.directory(Self.versionFolder, create: true)
-            let number = try Self.versions(directory).first?.number ?? 0
-            guard number < 999_999 else { throw VaultError.invalid("Prompt 版本号已用完。") }
-            let version = PromptVersion(number: number + 1, created: Date(), reason: reason.trimmed, sha256: Self.hex(prompt.token))
+            let latest = try Self.versionNumbers(directory).first ?? 0
+            if latest > 0 { _ = try Self.version(latest, in: directory) }
+            guard latest < 999_999 else { throw VaultError.invalid("Prompt 版本号已用完。") }
+            let snapshot = try streamReferences.map { paths in
+                try Self.streamMaterials(demand, folder: folder, in: root, alsoReferenced: paths).map {
+                    VaultStreamMaterialSnapshot(relativePath: $0.id, filename: $0.attachment.filename, bytes: $0.bytes)
+                }.sorted { $0.relativePath < $1.relativePath }
+            }
+            let version = PromptVersion(number: latest + 1, created: Date(), reason: reason.trimmed,
+                                        sha256: Self.hex(prompt.token), materials: snapshot)
             try Self.publishVersion(version, text: prompt.value, in: directory)
             return version
+        }
+    }
+
+    public func streamVersionPage(of demand: VaultDemand, before cursor: Int? = nil, limit: Int = 5) throws -> VaultStreamVersionPage {
+        try atRoot { root in
+            let folder = try Self.demandFolder(demand, in: root)
+            guard try folder.node(Self.versionFolder) != nil else { return .init(rows: [], total: 0, next: nil) }
+            let versions = try folder.directory(Self.versionFolder)
+            let numbers = try Self.versionNumbers(versions)
+            let matching = numbers.lazy.filter { number in cursor.map { number < $0 } ?? true }
+            let chosen = Array(matching.prefix(min(25, max(1, limit)) + 1))
+            let capacity = min(25, max(1, limit))
+            let page = try chosen.prefix(capacity).map { try Self.version($0, in: versions) }
+            return .init(rows: page, total: numbers.count, next: chosen.count > capacity ? page.last?.number : nil)
         }
     }
 
@@ -294,14 +337,24 @@ public final class VaultStore: Sendable {
         return try encoder.encode(value)
     }
 
+    static func versionNumbers(_ folder: VaultDirectory) throws -> [Int] {
+        try folder.names().compactMap { name in
+            guard name.hasPrefix("V"), let value = Int(name.dropFirst()), (1...999_999).contains(value),
+                  name == PromptVersion.directory(value), try folder.node(name) == .directory else { return nil }
+            return value
+        }.sorted(by: >)
+    }
+
+    static func version(_ number: Int, in folder: VaultDirectory) throws -> PromptVersion {
+        try Task.checkCancellation()
+        let name = PromptVersion.directory(number)
+        let entry = try JSONDecoder().decode(PromptVersion.self, from: folder.directory(name).data("version.json"))
+        guard number == entry.number else { throw VaultError.conflict(name) }
+        return entry
+    }
+
     private static func versions(_ folder: VaultDirectory) throws -> [PromptVersion] {
-        try sortedNames(folder).compactMap { name in
-            guard name.hasPrefix("V"), let value = Int(name.dropFirst()), name == PromptVersion.directory(value) else { return nil }
-            let dir = try folder.directory(name)
-            let version = try JSONDecoder().decode(PromptVersion.self, from: dir.data("version.json"))
-            guard value == version.number else { throw VaultError.conflict(name) }
-            return version
-        }.sorted { $0.number > $1.number }
+        try versionNumbers(folder).map { try version($0, in: folder) }
     }
 
     private static func publishVersion(_ entry: PromptVersion, text: String, in versions: VaultDirectory) throws {
