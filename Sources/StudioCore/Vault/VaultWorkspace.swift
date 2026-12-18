@@ -52,6 +52,29 @@ public struct WorkspaceMaterialPage: Sendable {
     }
 }
 
+/// Reserve an in-memory identity without touching Finder. The same ID is
+/// used by the active editor, the timeline row and the eventual Markdown pair.
+public struct VaultWorkspaceDraft: Equatable, Sendable {
+    private let uuid: UUID
+    public let entry: VaultStreamEntry
+
+    public init(project: String, now: Date = .now) {
+        let uuid = UUID()
+        self.uuid = uuid
+        entry = .init(id: "intent:" + uuid.uuidString,
+                      demand: .init(project: project, name: "Intent-" + uuid.uuidString), modified: now, title: nil)
+    }
+
+    fileprivate var storedID: Data { Data(uuid.uuidString.utf8) }
+}
+
+public struct VaultWorkspacePublication: Sendable {
+    public let entry: VaultStreamEntry
+    public let requirement: VaultText
+    public let prompt: VaultText
+    public let attachmentEdit: VaultPaste?
+}
+
 extension VaultStore {
     static let sharedProjectFile = ".intent-shared-materials.json"
     static let streamTitleFile = ".intent-title.json"
@@ -79,32 +102,48 @@ extension VaultStore {
     /// Titles never become synthesized headings in user text.
     public func createWorkspaceDemand(in project: String, requirement: String, prompt: String,
                                       imports: [VaultImport] = [], into part: VaultDocument = .requirement) throws -> VaultStreamEntry {
+        try publishWorkspaceDraft(.init(project: project), requirement: requirement, prompt: prompt,
+                                  imports: imports, into: part).entry
+    }
+
+    /// Record source baselines in the same staged transaction, not by
+    /// reopening the new folder after publishing. No fallible second phase.
+    public func publishWorkspaceDraft(_ draft: VaultWorkspaceDraft, requirement: String, prompt: String,
+                                      imports: [VaultImport] = [], into part: VaultDocument = .requirement,
+                                      at selection: NSRange? = nil) throws -> VaultWorkspacePublication {
         guard !requirement.trimmed.isEmpty || !prompt.trimmed.isEmpty || !imports.isEmpty else {
             throw VaultError.invalid("先写正文、Prompt 或添加资料。")
         }
-        guard requirement.utf8.count <= 16 * 1024 * 1024, prompt.utf8.count <= 16 * 1024 * 1024,
-              !requirement.utf8.contains(0), !prompt.utf8.contains(0) else { throw VaultError.tooLarge }
-        let uuid = UUID()
-        let name = "Intent-" + uuid.uuidString
-        let demand = VaultDemand(project: project, name: name)
-        try atRoot(writing: true) { root in
-            let project = try Self.projectFolder(project, in: root)
+        guard requirement.utf8.count <= 16 * 1024 * 1024, prompt.utf8.count <= 16 * 1024 * 1024 else { throw VaultError.tooLarge }
+        let body = try VaultText(Data(requirement.utf8), filename: VaultDocument.requirement.filename)
+        let instructions = try VaultText(Data(prompt.utf8), filename: VaultDocument.prompt.filename)
+        let target = part == .requirement ? body : instructions
+        let rawAt = selection ?? NSRange(location: target.value.utf16.count, length: 0)
+        if !imports.isEmpty, Range(rawAt, in: target.value) == nil {
+            throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
+        }
+        let demand = draft.entry.demand
+        return try atRoot(writing: true) { root in
+            let project = try Self.projectFolder(demand.project, in: root)
             let rooms = try project.directory(Self.intentsFolder)
+            guard try rooms.node(demand.name) == nil else { throw VaultError.collision(demand.name) }
+            // Validate selection before touching the shared store. A checked
+            // insertion preserves an existing text selection rather than cutting it.
             let assets = imports.isEmpty ? [] : try Self.saveWorkspaceMaterials(imports, in: root)
-            let lines = assets.map(\.markdown).joined(separator: "\n")
-            func value(_ original: String, for target: VaultDocument) -> Data {
-                if part != target || lines.isEmpty { return Data(original.utf8) }
-                return Data((original + (original.isEmpty || original.hasSuffix("\n") ? "" : "\n") + lines + "\n").utf8)
-            }
-            try rooms.stageDirectory(as: name) { folder, _ in
-                try folder.write(value(requirement, for: .requirement), to: VaultDocument.requirement.filename)
-                try folder.write(value(prompt, for: .prompt), to: VaultDocument.prompt.filename)
-                try folder.write(Data(uuid.uuidString.utf8), to: Self.streamIdentifierFile)
+            let edit = assets.isEmpty ? nil : try Self.attachmentEdit(assets, at: .init(location: NSMaxRange(rawAt), length: 0),
+                                                                     to: part, actual: target)
+            let requirement = part == .requirement ? edit?.body ?? body : body
+            let prompt = part == .prompt ? edit?.body ?? instructions : instructions
+            return try rooms.stageDirectory(as: demand.name) { folder, _ in
+                try folder.write(Data(requirement.value.utf8), to: VaultDocument.requirement.filename)
+                try folder.write(Data(prompt.value.utf8), to: VaultDocument.prompt.filename)
+                try folder.write(draft.storedID, to: Self.streamIdentifierFile)
                 try folder.write(Self.encode(StreamTitle(title: nil)), to: Self.streamTitleFile)
                 if !assets.isEmpty { _ = try Self.recordStreamMaterials(assets, demandFolder: folder, project: project, root: root) }
+                guard let entry = try Self.streamEntry(demand, room: folder), entry.id == draft.entry.id else { throw VaultError.damaged(demand.name) }
+                return .init(entry: entry, requirement: requirement, prompt: prompt, attachmentEdit: edit)
             }
         }
-        return try streamEntry(for: demand)
     }
 
     /// New vault-wide imports are content-addressed across all projects.

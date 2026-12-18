@@ -34,15 +34,15 @@ struct StreamBookmark: Codable, Equatable {
     let inset: Double
 }
 
-struct StreamQuickDraft: Equatable {
-    let id = UUID()
-    var text = StreamExcerpt()
-    var editing = VaultDocument.requirement
-    var caret: [VaultDocument: NSRange] = [:]
-    var busy = false
-    var composing = false
-    var revision = 0
-    var effective: Bool { !text.requirement.trimmed.isEmpty || !text.prompt.trimmed.isEmpty }
+enum StreamLanePlan: Equatable {
+    case insert(project: String?, offset: Int)
+    case move(UUID, offset: Int)
+    case orderProject(String, before: String)
+
+    var isMove: Bool {
+        if case .insert = self { return false }
+        return true
+    }
 }
 
 struct StreamSavedPane: Codable {
@@ -96,6 +96,7 @@ public final class StreamWorkspace {
     @ObservationIgnored private var publishedDuringScan: [String: VaultStreamEntry] = [:]
     @ObservationIgnored private var saver: Task<Void, Never>?
     @ObservationIgnored private var switching = false
+    @ObservationIgnored private var firstSave: Task<Void, Never>?
     @ObservationIgnored private var defaults: UserDefaults?
     @ObservationIgnored private let defaultsKey = "intent-studio.parallel-workspace-1"
 
@@ -103,6 +104,11 @@ public final class StreamWorkspace {
         documents = session
         defaults = session.streamPreferenceStore
         documents.enableParallelEditors()
+        documents.workspaceDraftEdited = { [weak self] in self?.scheduleDraftSave() }
+        documents.workspaceDraftImports = { [weak self] items, part, range in
+            guard let self, let pane = panes.first(where: { $0.id == editingPane }) else { return }
+            quickImport(items, part: part, into: pane, at: range)
+        }
     }
 
     var focused: IntentStreamModel? { panes.first { $0.id == activePane } ?? panes.first }
@@ -203,14 +209,6 @@ public final class StreamWorkspace {
 
     func takeEditor(_ pane: IntentStreamModel) async -> Bool {
         guard panes.contains(where: { $0 === pane }), !switching else { return false }
-        for owner in panes where owner.quick != nil {
-            if owner.quick?.busy == true || owner.quick?.composing == true {
-                documents.notice = "请先完成快速记录的输入或资料导入。"; return false
-            }
-            if owner.quick?.effective == true {
-                guard saveQuick(owner, activate: false) else { return false }
-            } else { owner.quick = nil }
-        }
         if editingPane == pane.id { focus(pane); return true }
         switching = true
         defer { switching = false }
@@ -233,21 +231,10 @@ public final class StreamWorkspace {
         return .init(pane: id, demand: demand, selection: documents.selectionID)
     }
 
-    func externalQuick(at point: NSPoint, window: NSWindow) -> StreamQuickFocusStamp? {
-        guard let pane = focused, let draft = pane.quick,
-              !pane.viewport.contains(point, in: window, marker: "quick:" + draft.id.uuidString) else { return nil }
-        return .init(pane: pane.id, id: draft.id)
-    }
-
-    func finishOutsideClick(editor: StreamEditorFocusStamp?, quick: StreamQuickFocusStamp?) {
-        if let editor, editor.pane == editingPane, editor.selection == documents.selectionID,
+    func finishOutsideClick(editor: StreamEditorFocusStamp) {
+        if editor.pane == editingPane, editor.selection == documents.selectionID,
            let pane = panes.first(where: { $0.id == editor.pane }), pane.mountedID == editor.demand {
             closeEditorIfCurrent(pane)
-        }
-        if let quick, let pane = panes.first(where: { $0.id == quick.pane }), let draft = pane.quick,
-           draft.id == quick.id, !draft.busy, !draft.composing {
-            if draft.effective { _ = saveQuick(pane, activate: false) }
-            else { pane.quick = nil }
         }
     }
 
@@ -267,40 +254,58 @@ public final class StreamWorkspace {
         }
     }
 
-    func canDropLane(_ source: StreamLaneSource, on destination: StreamLaneDestination, after: Bool) -> Bool {
-        guard validLaneSource(source) else { return false }
-        switch (source, destination) {
-        case (.project(let source), .beforeProject(let target)):
-            return source != target && index.projects.contains { $0.name == target }
-        case (.pane(let from), .pane(let target)):
-            return from != target && panes.contains { $0.id == target }
-        case (.project(let name), .pane(let target)):
-            guard let pane = panes.first(where: { $0.id == target }), pane.project != name else { return false }
-            return panes.count < allowedSplits || panes.contains { $0.project == name }
-        default: return false
+    /// Resolve before/after into one checked slot before showing feedback
+    /// or changing model state. No-op gaps around the source are not targets.
+    func laneDropPlan(_ source: StreamLaneSource, _ destination: StreamLaneDestination) -> StreamLanePlan? {
+        switch destination {
+        case .beforeProject(let target):
+            guard case .project(let name) = source, name != target, validLaneSource(source),
+                  index.projects.contains(where: { $0.name == target }) else { return nil }
+            return .orderProject(name, before: target)
+        case .insertion(let gap):
+            let order = panes.map(\.id)
+            guard !order.isEmpty, gap.belongs(to: order) else { return nil }
+            switch source {
+            case .pane(let id): return relocation(id, gap: gap)
+            case .project(let name):
+                if let existing = panes.first(where: { $0.project == name }) {
+                    return relocation(existing.id, gap: gap)
+                }
+                return panes.count < allowedSplits && validLaneSource(source) ? .insert(project: name, offset: gap.index) : nil
+            }
         }
     }
 
+    private func relocation(_ id: UUID, gap: StreamLaneGap) -> StreamLanePlan? {
+        guard let from = panes.firstIndex(where: { $0.id == id }), let offset = gap.insertingAfterRemoval(of: from) else { return nil }
+        return .move(id, offset: offset)
+    }
+
     @discardableResult
-    func acceptLane(_ source: StreamLaneSource, on destination: StreamLaneDestination, after: Bool) -> Bool {
-        guard canDropLane(source, on: destination, after: after) else { return false }
-        switch (source, destination) {
-        case (.project(let name), .pane(let target)): return split(project: name, beside: target, after: after)
-        case (.pane(let id), .pane(let target)):
-            move(id, beside: target, after: after)
-            if let lane = panes.first(where: { $0.id == id }) { focus(lane) }
-            return true
-        case (.project(let source), .beforeProject(let target)):
-            orderProject(source, before: target)
-            return true
-        default: return false
+    func applyLaneDrop(_ plan: StreamLanePlan) -> Bool {
+        switch plan {
+        case .insert(let project, let offset):
+            guard (0...panes.count).contains(offset) else { return false }
+            let pane = IntentStreamModel(documents, workspace: self)
+            pane.configure(.init(id: pane.id, project: project))
+            pane.apply(index, initial: true)
+            panes.insert(pane, at: offset)
+            weights[pane.id] = 1
+            focus(pane)
+        case .move(let id, let offset):
+            guard let from = panes.firstIndex(where: { $0.id == id }), panes.indices.contains(offset), from != offset else { return false }
+            let item = panes.remove(at: from)
+            panes.insert(item, at: offset)
+            focus(item)
+        case .orderProject(let source, let target): orderProject(source, before: target)
         }
+        changed()
+        return true
     }
 
     func openProject(_ project: String?) async {
         guard let pane = focused else { return }
-        if let quick = pane.quick, quick.effective, !saveQuick(pane, activate: false) { return }
-        guard pane.quick?.busy != true, !panelImporting else { return }
+        guard documents.progress == nil, !panelImporting else { return }
         if let existing = panes.first(where: { $0.project == project }), existing !== pane {
             if let item = existing.selection { await activateRemembered(existing, entry: item) }
             else { focus(existing) }
@@ -320,39 +325,31 @@ public final class StreamWorkspace {
 
     @discardableResult
     func split(project: String?, beside target: UUID, after: Bool, permitExistingLayout: Bool = false) -> Bool {
+        let order = panes.map(\.id)
+        guard let indexOfTarget = order.firstIndex(of: target) else { return false }
+        let gap = StreamLaneGap(indexOfTarget + (after ? 1 : 0), in: order)
         if let existing = panes.first(where: { $0.project == project }) {
-            move(existing.id, beside: target, after: after)
-            focus(existing)
-            return true
+            if let plan = relocation(existing.id, gap: gap) { return applyLaneDrop(plan) }
+            return false
         }
         guard panes.count < (permitExistingLayout ? 16 : allowedSplits) else {
             documents.notice = "请加宽窗口或先关闭一个分屏。现有项目和草稿不变。"
             return false
         }
-        guard project == nil || index.projects.contains(where: { $0.name == project }),
-              let offset = panes.firstIndex(where: { $0.id == target }) else { return false }
-        let pane = IntentStreamModel(documents, workspace: self)
-        pane.configure(.init(id: pane.id, project: project))
-        pane.apply(index, initial: true)
-        panes.insert(pane, at: after ? offset + 1 : offset)
-        weights[pane.id] = 1
-        focus(pane)
-        changed()
-        return true
+        guard project == nil || index.projects.contains(where: { $0.name == project }) else { return false }
+        return applyLaneDrop(.insert(project: project, offset: gap.index))
     }
 
     func move(_ id: UUID, beside target: UUID, after: Bool) {
-        guard id != target, let from = panes.firstIndex(where: { $0.id == id }), panes.contains(where: { $0.id == target }) else { return }
-        let item = panes.remove(at: from)
-        guard let offset = panes.firstIndex(where: { $0.id == target }) else { return }
-        panes.insert(item, at: after ? offset + 1 : offset)
-        changed()
+        let order = panes.map(\.id)
+        guard let target = order.firstIndex(of: target),
+              let plan = relocation(id, gap: .init(target + (after ? 1 : 0), in: order)) else { return }
+        _ = applyLaneDrop(plan)
     }
 
     func close(_ pane: IntentStreamModel) async {
-        guard panes.count > 1, !switching, !panelImporting, pane.quick?.busy != true,
+        guard panes.count > 1, !switching, !panelImporting, documents.progress == nil,
               let offset = panes.firstIndex(where: { $0 === pane }) else { return }
-        if pane.quick?.effective == true, !saveQuick(pane, activate: false) { return }
         if editingPane == pane.id {
             do { try await pane.yieldEditor() } catch { documents.error = error.localizedDescription; return }
             editingPane = nil
@@ -417,13 +414,9 @@ public final class StreamWorkspace {
     func renameProject(_ project: VaultProject, to title: String) async -> Bool {
         guard let vault = documents.store, !switching, !panelImporting else { return false }
         let involved = panes.filter { $0.project == project.name }
-        guard !involved.contains(where: { $0.quick?.busy == true }) else { return false }
-        for pane in involved where pane.quick?.effective == true {
-            if !saveQuick(pane, activate: false) { return false }
-        }
         do {
             try documents.prepareToLeaveStream()
-            if documents.demand?.project == project.name {
+            if documents.editorDemand?.project == project.name {
                 if let pane = panes.first(where: { $0.id == editingPane }) { try await pane.yieldEditor() }
                 try documents.clearStreamSelection()
             }
@@ -460,47 +453,117 @@ public final class StreamWorkspace {
         } catch { documents.error = error.localizedDescription; return false }
     }
 
-    func beginQuick(_ pane: IntentStreamModel) {
-        guard documents.store != nil, pane.project != nil || index.projects.first != nil else { return }
-        focus(pane)
-        if pane.quick == nil { pane.quick = .init() }
-        pane.quickFocus &+= 1
+    func quickProject(for pane: IntentStreamModel) -> String? {
+        pane.project ?? orderedProjects.first(where: { !archived.contains($0.name) })?.name
+    }
+
+    func beginQuick(_ pane: IntentStreamModel) async {
+        guard let vault = documents.store, let project = quickProject(for: pane), !panelImporting else { return }
+        if pane.quick != nil, editingPane == pane.id {
+            guard documents.progress == nil else { return }
+            focus(pane)
+            documents.focusStreamEditor(pane.part)
+            pane.showLatest()
+            return
+        }
+        guard !switching, panes.contains(where: { $0 === pane }) else { return }
+        switching = true
+        defer { switching = false }
+        do {
+            if let owner = panes.first(where: { $0.id == editingPane }) { try await owner.yieldEditor() }
+            else { try documents.prepareToLeaveStream() }
+            guard documents.store === vault, panes.contains(where: { $0 === pane }), !Task.isCancelled else { return }
+            let draft = VaultWorkspaceDraft(project: project)
+            try documents.beginStreamDraft(draft)
+            editingPane = pane.id
+            pane.startDraft(draft)
+            focus(pane)
+            documents.applyStreamMode(pane.displayMode)
+            documents.focusStreamEditor(pane.part)
+            changed()
+        } catch { documents.error = error.localizedDescription }
+    }
+
+    private func scheduleDraftSave() {
+        firstSave?.cancel()
+        guard let draft = documents.workspaceDraft else { return }
+        firstSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(360)) } catch { return }
+            guard let self, documents.workspaceDraft == draft, let pane = panes.first(where: { $0.id == editingPane }) else { return }
+            firstSave = nil
+            // The protected native composition-end event retries; never
+            // poll or persist an unfinished candidate string.
+            guard documents.progress == nil, !documents.hasStreamComposition else { return }
+            _ = saveQuick(pane)
+        }
     }
 
     @discardableResult
-    func saveQuick(_ pane: IntentStreamModel, activate: Bool = true) -> Bool {
-        guard let draft = pane.quick, draft.effective, !draft.busy, !draft.composing, let vault = documents.store,
-              let project = pane.project ?? orderedProjects.first(where: { !archived.contains($0.name) })?.name else { return false }
-        do {
-            // Two small, atomic source writes are committed before publishing
-            // its node; never writes disposable empty drafts to Finder.
-            let created = try vault.createWorkspaceDemand(in: project, requirement: draft.text.requirement, prompt: draft.text.prompt)
-            pane.quick = nil
-            update(created)
-            if activate { Task { await pane.adopt(created, part: draft.editing, selection: draft.caret[draft.editing]) } }
-            return true
-        } catch { documents.error = error.localizedDescription; return false }
+    func saveQuick(_ pane: IntentStreamModel) -> Bool {
+        do { return try persistQuick(pane) }
+        catch { documents.error = error.localizedDescription; return false }
     }
 
-    func quickImport(_ items: [VaultImport], part: VaultDocument, into pane: IntentStreamModel) {
-        guard !items.isEmpty, let draft = pane.quick, !draft.busy, !draft.composing,
-              let vault = documents.store, let project = pane.project ?? orderedProjects.first(where: { !archived.contains($0.name) })?.name else { return }
-        pane.quick?.busy = true
+    @discardableResult
+    private func persistQuick(_ pane: IntentStreamModel) throws -> Bool {
+        guard let draft = pane.quick, documents.draftHasContent, let vault = documents.store else { return false }
+        try documents.prepareToLeaveStream()
+        firstSave?.cancel(); firstSave = nil
+        let created = try vault.publishWorkspaceDraft(draft, requirement: documents.buffer(.requirement).text,
+                                                      prompt: documents.buffer(.prompt).text)
+        documents.finishStreamDraft(created)
+        update(created.entry)
+        return true
+    }
+
+    /// Called only after the editor has passed the native IME / save checks.
+    /// On a CAS/creation error the same two buffers and native views stay open.
+    func settleDraft(in pane: IntentStreamModel) throws {
+        guard pane.quick != nil else { return }
+        if documents.draftHasContent { _ = try persistQuick(pane) }
+        else {
+            firstSave?.cancel(); firstSave = nil
+            documents.discardStreamDraft()
+            pane.forgetEmptyDraft()
+        }
+    }
+
+    func quickImport(_ items: [VaultImport], part: VaultDocument, into pane: IntentStreamModel, at selection: NSRange? = nil) {
+        guard !items.isEmpty, let draft = pane.quick, let vault = documents.store,
+              documents.startStreamDraftImport(into: part) else { return }
+        firstSave?.cancel(); firstSave = nil
+        let requirement = documents.buffer(.requirement).text, prompt = documents.buffer(.prompt).text
         Task {
-            defer { if pane.quick?.id == draft.id { pane.quick?.busy = false } }
+            defer {
+                documents.endStreamDraftImport()
+                if documents.workspaceDraft == draft { scheduleDraftSave() }
+            }
             let work = Task.detached(priority: .userInitiated) {
-                try vault.createWorkspaceDemand(in: project, requirement: draft.text.requirement, prompt: draft.text.prompt,
-                                               imports: items, into: part)
+                try vault.publishWorkspaceDraft(draft, requirement: requirement, prompt: prompt,
+                                                imports: items, into: part, at: selection)
             }
             do {
                 let created = try await work.value
-                guard documents.store === vault, pane.quick?.id == draft.id else { return }
-                pane.quick = nil
+                guard documents.store === vault, documents.workspaceDraft == draft else { return }
+                documents.finishStreamDraft(created, attachmentIn: part)
                 materialRevision &+= 1
-                update(created)
-                await pane.adopt(created, part: part)
+                update(created.entry)
             } catch { documents.error = error.localizedDescription }
         }
+    }
+
+    public func saveCurrentWorkingFiles() {
+        do { try saveBeforeClosing() } catch { documents.error = error.localizedDescription }
+    }
+
+    public var canSaveCurrentPromptVersion: Bool {
+        guard let pane = panes.first(where: { $0.id == editingPane }), pane.mountedID != nil,
+              documents.preview == nil, documents.progress == nil else { return false }
+        return !documents.buffer(.prompt).text.trimmed.isEmpty
+    }
+
+    public func saveCurrentPromptVersion() async {
+        if canSaveCurrentPromptVersion, let pane = panes.first(where: { $0.id == editingPane }) { await pane.saveVersion() }
     }
 
     func touch(_ demand: VaultDemand) async {
@@ -561,12 +624,12 @@ public final class StreamWorkspace {
     }
 
     public func saveBeforeClosing() throws {
-        guard !panelImporting, !panes.contains(where: { $0.quick?.busy == true || $0.quick?.composing == true }) else {
+        guard !panelImporting else {
             throw VaultError.invalid("正在保存资料，请完成后退出。")
         }
         try documents.prepareToLeaveStream()
-        for pane in panes where pane.quick?.effective == true {
-            guard saveQuick(pane, activate: false) else { throw VaultError.invalid(documents.error ?? "底部草稿还没有保存。") }
+        if let pane = panes.first(where: { $0.id == editingPane }), documents.draftHasContent {
+            _ = try persistQuick(pane)
         }
         persist()
     }

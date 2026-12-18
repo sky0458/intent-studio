@@ -49,7 +49,7 @@ struct LiveMarkdownEditor: View {
         let selection = model.selectionID
         let id = model.streamDocumentID(part, history: history?.version) ??
             (selection.uuidString + ":" + part.rawValue + (history.map { ":V\($0.version.number)" } ?? ""))
-        if let vault = model.store, let demand = model.demand {
+        if let vault = model.store, let demand = model.editorDemand {
             AttachmentEditorSurface(part: part, history: history, selection: selection, id: id,
                                     vault: vault, demand: demand, session: model).id(id)
         }
@@ -78,10 +78,11 @@ private struct AttachmentEditorSurface: View {
     var body: some View {
         let saved = history?.text.value
         let buffer = session.buffer(part)
-        let mode = saved == nil ? session.editorMode(part) : .reading
+        let mode = session.editorMode(part)
         surface(buffer: buffer, saved: saved, mode: mode)
             .background(StudioPalette.canvas)
-            .task {
+            .task(id: session.workspaceDraft == nil) {
+                guard session.workspaceDraft == nil else { return }
                 interactions.updateDefault(AttachmentDisplayMode(rawValue: imageDefault) ?? .medium)
                 await interactions.load(saved ?? buffer.text)
             }
@@ -110,14 +111,15 @@ private struct AttachmentEditorSurface: View {
         config.services = MarkdownEditorServices(images: interactions.provider, syntaxHighlighter: NativePromptHighlight())
 
         let label = saved == nil ? part.title : "Prompt 历史"
+        let writable = saved == nil && mode != .reading && !session.editorInputBlocked(part)
         var view = NativeTextViewWrapper(
             text: Binding(get: { saved ?? session.buffer(part).text }, set: { source in
                 guard saved == nil, selection == session.selectionID else { return }
                 session.edit(source, in: part)
             }),
             configuration: config, fontName: NSFont.systemFont(ofSize: 14).fontName, fontSize: 14,
-            documentId: id, parkingKey: session.usesIntentStream ? session.streamParkingKey(part) : nil, isEditable: mode != .reading && session.importing != part,
-            fileDrop: EditorFileDrop(action: { _, _ in mode == .reading ? .refuse : .insert },
+            documentId: id, parkingKey: session.usesIntentStream ? session.streamParkingKey(part) : nil, isEditable: writable,
+            fileDrop: EditorFileDrop(action: { _, _ in writable ? .insert : .refuse },
                                      markdown: { _ in nil }, handOff: { _ in })
         )
         var host = MarkdownEditorHost()
@@ -140,6 +142,9 @@ private struct AttachmentEditorSurface: View {
                 host.selection = MarkdownSourceSelection(serial: buffer.caretRequest, range: buffer.caret)
             }
             host.sourceEdit = buffer.nativeEdit
+            host.compositionEnded = {
+                if selection == session.selectionID { session.draftCompositionEnded() }
+            }
             host.focusSerial = session.requestedEditorFocus == part ? session.editorRevealSerial : 0
             host.selected = { range in
                 if selection == session.selectionID { session.setCaret(range, in: part) }

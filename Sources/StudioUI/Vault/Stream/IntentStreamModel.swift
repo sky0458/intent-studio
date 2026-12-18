@@ -51,17 +51,23 @@ final class IntentStreamModel: Identifiable {
     var solo: VaultDocument?
     var viewportBookmark: StreamBookmark?
     var readerBookmark: [VaultDocument: StreamEditorBookmark] = [:]
-    var modeBookmark: [VaultDocument: VaultEditorMode] = [:]
+    private(set) var displayMode = VaultEditorMode.live
     var selectedVersion: Int?
-    var quick: StreamQuickDraft?
-    var quickFocus = 0
+    var quick: VaultWorkspaceDraft? {
+        guard let draft = documents.workspaceDraft, workspace?.editingPane == id, mountedID == draft.entry.id else { return nil }
+        return draft
+    }
     var isAtNewest = true
 
     init(_ documents: VaultSession, id: UUID = UUID(), workspace: StreamWorkspace? = nil) {
         self.documents = documents; self.id = id; self.workspace = workspace
     }
 
-    var rows: [StreamRow] { StreamRow.timeline(Array(entries.reversed())) }
+    var rows: [StreamRow] {
+        var ordered = Array(entries.reversed())
+        if let quick, !ordered.contains(where: { $0.id == quick.entry.id }) { ordered.append(quick.entry) }
+        return StreamRow.timeline(ordered)
+    }
     var selection: VaultStreamEntry? { activeID.flatMap(index.entry) }
     var isEditing: Bool { workspace?.editingPane == id || workspace == nil }
 
@@ -71,7 +77,7 @@ final class IntentStreamModel: Identifiable {
         let bookmark = isAtNewest || initial ? nil : viewportBookmark
         index = updated
         matchedIDs = query.trimmed.isEmpty ? nil : (matchedIDs ?? []).union(headerMatches() ?? [])
-        if let activeID, updated.entry(activeID) == nil, !documents.dirty {
+        if let activeID, quick == nil, updated.entry(activeID) == nil, !documents.dirty {
             self.activeID = nil
             if isEditing { try? documents.clearStreamSelection(); mountedID = nil }
         }
@@ -86,11 +92,11 @@ final class IntentStreamModel: Identifiable {
         project = state.project
         query = state.query
         editorLayout = state.layout
-        editorFraction = state.editorFraction
+        editorFraction = state.editorFraction.isFinite ? min(0.8, max(0.2, state.editorFraction)) : 0.54
         activeID = state.selection
         selectedVersion = state.version
         part = state.part
-        modeBookmark = state.modes.compactMapValues(VaultEditorMode.init(rawValue:))
+        displayMode = state.modes[state.part].flatMap(VaultEditorMode.init(rawValue:)) ?? .live
         readerBookmark = state.reader
         viewportBookmark = state.bookmark
         isAtNewest = state.bookmark == nil
@@ -98,21 +104,22 @@ final class IntentStreamModel: Identifiable {
 
     func archiveSnapshot(weight: Double) -> StreamSavedPane {
         .init(id: id, project: project, weight: weight, layout: editorLayout, editorFraction: editorFraction,
-              query: query, selection: activeID, version: selectedVersion, part: part, modes: modeBookmark.mapValues(\.rawValue),
+              query: query, selection: quick == nil ? activeID : nil, version: selectedVersion, part: part,
+              modes: [part: displayMode.rawValue],
               reader: readerBookmark, bookmark: isAtNewest ? nil : viewportBookmark)
     }
 
     func changeProject(_ project: String?) async -> Bool {
         guard self.project != project else { return true }
         if isEditing && mountedID != nil {
-            do { try documents.prepareToLeaveStream() } catch { documents.error = error.localizedDescription; return false }
             await closeEditor()
+            guard mountedID == nil else { return false }
             selectedVersion = nil
         }
         self.project = project
         searchWorker?.cancel(); searchGeneration = UUID(); searching = false
         query = ""; lastQuery = ""; matchedIDs = nil; searchLimited = false
-        activeID = nil; viewportBookmark = nil; isAtNewest = true; quick = nil
+        activeID = nil; viewportBookmark = nil; isAtNewest = true
         resetPage()
         setAnchor(StreamBookmark.end)
         return true
@@ -275,7 +282,7 @@ final class IntentStreamModel: Identifiable {
         hasNewer = false
         // The document's source buffer remains owned and was checked before
         // a search/filter change; the presentation can release its host.
-        if let activeID, !entries.contains(where: { $0.id == activeID }) { mountedID = nil }
+        if quick == nil, let activeID, !entries.contains(where: { $0.id == activeID }) { mountedID = nil }
     }
 
     private func rebuild(count: Int, including requested: String?) {
@@ -363,6 +370,65 @@ final class IntentStreamModel: Identifiable {
         while previewAccess.count > 20 { previews.removeValue(forKey: previewAccess.removeFirst()) }
     }
 
+    func startDraft(_ draft: VaultWorkspaceDraft) {
+        sequence = UUID()
+        activationWorker?.cancel()
+        revisionWorker?.cancel()
+        searchWorker?.cancel()
+        searchGeneration = UUID()
+        query = ""; lastQuery = ""; matchedIDs = nil; searching = false; searchLimited = false
+        historyRequest = UUID()
+        history = []; historyTotal = 0; historyNext = nil; readingHistory = false
+        readerBookmark = [:]
+        selectedVersion = nil
+        activeID = draft.entry.id
+        mountedID = draft.entry.id
+        showLatest()
+    }
+
+    func forgetEmptyDraft() {
+        activeID = nil
+        readerBookmark = [:]
+        selectedVersion = nil
+    }
+
+    func chooseDisplayMode(_ mode: VaultEditorMode) {
+        guard displayMode != mode else { return }
+        if isEditing {
+            guard documents.progress == nil, !documents.hasStreamComposition else {
+                documents.notice = "请先完成输入法组字或附件导入，再切换展示。"
+                return
+            }
+            documents.applyStreamMode(mode)
+        }
+        displayMode = mode
+        workspace?.changed()
+    }
+
+    func chooseEditorLayout(_ layout: StreamEditorLayout) {
+        guard editorLayout != layout || solo != nil else { return }
+        if isEditing && documents.hasStreamComposition {
+            documents.notice = "请先完成输入法组字，再调整布局。"
+            return
+        }
+        editorLayout = layout
+        solo = nil
+        workspace?.changed()
+    }
+
+    func showPart(_ part: VaultDocument) {
+        guard self.part != part else { return }
+        if isEditing && mountedID != nil {
+            guard !documents.hasStreamComposition else {
+                documents.notice = "请先完成输入法组字，再切换标签。"
+                return
+            }
+            documents.focusStreamEditor(part)
+        }
+        self.part = part
+        workspace?.changed()
+    }
+
     @discardableResult
     func activate(_ entry: VaultStreamEntry, part: VaultDocument = .prompt, mount: Bool = true) async -> Bool {
         guard let vault = documents.store else { return false }
@@ -374,6 +440,7 @@ final class IntentStreamModel: Identifiable {
         defer { if sequence == token { activationWorker = nil } }
         do {
             try documents.prepareToLeaveStream()
+            if quick != nil, let workspace { try workspace.settleDraft(in: self) }
             if documents.demand != entry.demand {
                 let work = Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
@@ -391,7 +458,7 @@ final class IntentStreamModel: Identifiable {
                 try documents.selectStream(entry, reading: text)
                 if changeSelection { readerBookmark = [:]; selectedVersion = nil }
                 else { documents.restoreStreamReaders(readerBookmark) }
-                if workspace != nil { documents.applyStreamModes(modeBookmark) }
+                if workspace != nil { documents.applyStreamMode(displayMode) }
                 historyRequest = UUID()
                 history = []; historyTotal = 0; historyNext = nil; readingHistory = false
             } else if mount {
@@ -418,12 +485,12 @@ final class IntentStreamModel: Identifiable {
     func rememberReader() {
         guard isEditing else { return }
         if mountedID != nil { readerBookmark = documents.streamReaders() }
-        modeBookmark = documents.currentStreamModes()
-        part = documents.focused
+        if mountedID != nil { part = documents.focused }
     }
 
     func hideEditorsAfterSaving() throws {
         try documents.prepareToLeaveStream()
+        if quick != nil { try workspace?.settleDraft(in: self) }
         sequence = UUID()
         activationWorker?.cancel(); revisionWorker?.cancel()
         historyRequest = UUID(); readingHistory = false
@@ -477,16 +544,6 @@ final class IntentStreamModel: Identifiable {
         if publishAnchor { setAnchor("demand:" + id) }
     }
 
-    func adopt(_ draft: VaultStreamEntry, part: VaultDocument, selection: NSRange? = nil) async {
-        go(to: draft.id, publishAnchor: false)
-        guard await activate(draft, part: part) else { return }
-        let length = documents.buffer(part).text.utf16.count
-        let at = min(length, max(0, selection?.location ?? length))
-        documents.requestCaret(NSRange(location: at, length: min(length - at, selection?.length ?? 0)), in: part)
-        showLatest()
-        go(to: draft.id)
-    }
-
     func copyWorkingPrompt(_ item: VaultStreamEntry, to board: NSPasteboard) async {
         if documents.demand == item.demand {
             _ = documents.copySource(documents.buffer(.prompt).text, to: board)
@@ -523,6 +580,7 @@ final class IntentStreamModel: Identifiable {
     }
 
     func saveVersion() async {
+        if quick != nil, workspace?.saveQuick(self) != true { return }
         guard let demand = documents.demand else { return }
         do {
             _ = try await documents.saveStreamVersion()
@@ -536,12 +594,6 @@ final class IntentStreamModel: Identifiable {
     func followEditorFocus(_ target: VaultDocument) {
         guard mountedID != nil, part != target else { return }
         part = target
-        workspace?.changed()
-    }
-
-    func switchPartKeepingPreview(_ part: VaultDocument) {
-        self.part = part
-        documents.focusStreamEditor(part)
         workspace?.changed()
     }
 

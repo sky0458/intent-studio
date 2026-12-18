@@ -191,7 +191,7 @@ extension VaultStore {
         }
     }
 
-    private static func streamEntry(_ demand: VaultDemand, room: VaultDirectory) throws -> VaultStreamEntry? {
+    static func streamEntry(_ demand: VaultDemand, room: VaultDirectory) throws -> VaultStreamEntry? {
         guard let body = try room.entryStat(VaultDocument.requirement.filename), body.st_mode & S_IFMT == S_IFREG,
               let prompt = try room.entryStat(VaultDocument.prompt.filename), prompt.st_mode & S_IFMT == S_IFREG else { return nil }
         var modified = max(date(body), date(prompt))

@@ -198,6 +198,14 @@ extension VaultStore {
 
     private static func insertLinks(_ assets: [VaultAttachment], at selection: NSRange, to part: VaultDocument,
                                     folder: VaultDirectory, actual: VaultText, replacingReference: Bool = false) throws -> VaultPaste {
+        try attachmentEdit(assets, at: selection, to: part, actual: actual, replacingReference: replacingReference) {
+            try save($0, to: part, folder: folder, expecting: actual)
+        }
+    }
+
+    static func attachmentEdit(_ assets: [VaultAttachment], at selection: NSRange, to part: VaultDocument,
+                               actual: VaultText, replacingReference: Bool = false,
+                               writing: ((String) throws -> VaultText)? = nil) throws -> VaultPaste {
         let original = actual.value
         guard let range = Range(selection, in: original) else {
             throw VaultError.invalid("光标位置已变化。请重新选择插入位置。")
@@ -212,7 +220,9 @@ extension VaultStore {
         let after = suffix.hasPrefix("\n") ? "" : "\n"
         let insertion = replacingReference ? fresh.map(\.markdown).joined(separator: " ") :
             before + fresh.map(\.markdown).joined(separator: "\n") + after
-        let result = try save(prefix + insertion + suffix, to: part, folder: folder, expecting: actual)
+        let value = prefix + insertion + suffix
+        guard value.utf8.count <= 16 * 1024 * 1024 else { throw VaultError.tooLarge }
+        let result = try writing?(value) ?? VaultText(Data(value.utf8), filename: part.filename)
         return VaultPaste(body: result, assets: assets, insertedLinks: fresh.count, caret: prefix.utf16.count + insertion.utf16.count,
                           editRange: selection, insertion: insertion)
     }

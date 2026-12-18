@@ -79,7 +79,9 @@ struct IntentStudioApp: App {
                     StudioAppearanceCommand(manager: theme)
                 }
                 CommandGroup(after: .saveItem) {
-                    Button("保存工作稿") { workspace.saveWorkingFiles() }.keyboardShortcut("s")
+                    Button("保存工作稿") { stream.saveCurrentWorkingFiles() }.keyboardShortcut("s")
+                    Button("保存 Prompt 新版本") { Task { await stream.saveCurrentPromptVersion() } }
+                        .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!stream.canSaveCurrentPromptVersion)
                 }
             }
         Settings { IntentStudioPreferences(theme: theme) }

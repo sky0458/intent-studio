@@ -51,6 +51,7 @@ public struct MarkdownReferenceLanding: Equatable, Sendable {
     public var sourceEdit: MarkdownSourceEdit?
     public var focused: ((Bool) -> Void)?
     public var selected: ((NSRange) -> Void)?
+    public var compositionEnded: (() -> Void)?
     public var paste: ((NSPasteboard, NSRange) -> Bool)?
     public var drop: (([URL], NSRange) -> Bool)?
     public var dropImage: ((NSPasteboard, NSRange) -> Bool)?
@@ -129,6 +130,7 @@ extension NativeTextViewCoordinator {
             refreshStandardPresentation(in: view, sourceMode: configuration.rawSourceMode)
         }
         if view.deferredDynamicColorRedraw { view.redrawDynamicColors() }
+        view.standardHost?.compositionEnded?()
     }
 
     /// Native text replacement with a single explicit undo group; no source

@@ -61,6 +61,11 @@ public final class VaultSession {
     private(set) var tree: [VaultProjectTree] = []
     private(set) var projectID: String?
     private(set) var demand: VaultDemand?
+    private(set) var workspaceDraft: VaultWorkspaceDraft?
+    @ObservationIgnored var workspaceDraftEdited: (() -> Void)?
+    @ObservationIgnored var workspaceDraftImports: (([VaultImport], VaultDocument, NSRange) -> Void)?
+    var editorDemand: VaultDemand? { demand ?? workspaceDraft?.entry.demand }
+
     private(set) var selectionID = UUID()
     private var requirementBuffer: EditorBuffer?
     private var promptBuffer: EditorBuffer?
@@ -327,13 +332,14 @@ public final class VaultSession {
     }
 
     func edit(_ value: String, in part: VaultDocument) {
-        guard demand != nil, importing != part, editorMode(part) != .reading,
+        guard editorDemand != nil, !editorInputBlocked(part), editorMode(part) != .reading,
               var current = storedBuffer(part), !current.text.utf8.elementsEqual(value.utf8) else { return }
         current.text = value
         current.revision &+= 1
         current.nativeEdit = nil
         current.dirty = true
         storeBuffer(current, in: part)
+        if workspaceDraft != nil { workspaceDraftEdited?(); return }
         saveTasks[part]?.cancel()
         saveTasks[part] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(360))
@@ -439,6 +445,7 @@ public final class VaultSession {
         saveTasks.removeAll()
         projectID = project
         demand = nil
+        workspaceDraft = nil
         requirementBuffer = nil
         promptBuffer = nil
         nativeSelections.removeAll()
@@ -614,11 +621,15 @@ public final class VaultSession {
 
     func startPaste(_ items: [VaultImport], at range: NSRange, into part: VaultDocument = .requirement, selection: UUID,
                     replacing: Bool = false) {
-        guard mayInsertMaterials(into: part, selection: selection) else { return }
+        let drafting = workspaceDraft != nil
+        if drafting {
+            guard selectionID == selection, progress == nil, editorMode(part) != .reading, !replacing else { return }
+        } else if !mayInsertMaterials(into: part, selection: selection) { return }
         let length = buffer(part).text.utf16.count
         let start = max(0, min(range.location, length))
         let end = start + max(0, min(range.length, length - start))
         let insertion = replacing ? range : NSRange(location: end, length: 0)
+        if drafting { workspaceDraftImports?(items, part, insertion); return }
         importing = part
         progress = "正在为\(part.title)落盘附件"
         Task {
@@ -1032,10 +1043,77 @@ extension VaultSession {
         parallelEditors ? streamEditorKey + ":" + part.rawValue : streamEditorKey
     }
 
-    func currentStreamModes() -> [VaultDocument: VaultEditorMode] { modes }
+    func applyStreamMode(_ mode: VaultEditorMode) {
+        let selected: [VaultDocument: VaultEditorMode] = [.requirement: mode, .prompt: mode]
+        if modes != selected { modes = selected }
+    }
 
-    func applyStreamModes(_ values: [VaultDocument: VaultEditorMode]) {
-        for part in VaultDocument.allCases { modes[part] = values[part] ?? .live }
+    var hasStreamComposition: Bool {
+        materialEditors.values.contains { $0.contains { $0.view?.hasMarkedText() == true } }
+    }
+
+    var draftHasContent: Bool {
+        workspaceDraft != nil && VaultDocument.allCases.contains { !buffer($0).text.trimmed.isEmpty }
+    }
+
+    func editorInputBlocked(_ part: VaultDocument) -> Bool {
+        importing == part || (workspaceDraft != nil && importing != nil)
+    }
+
+    func beginStreamDraft(_ draft: VaultWorkspaceDraft) throws {
+        try prepareToLeaveStream()
+        unselect(project: draft.entry.demand.project)
+        workspaceDraft = draft
+        requirementBuffer = .init()
+        promptBuffer = .init()
+        bindStreamID(draft.entry)
+    }
+
+    func discardStreamDraft() {
+        guard let draft = workspaceDraft else { return }
+        unselect(project: draft.entry.demand.project)
+    }
+
+    func draftCompositionEnded() {
+        if draftHasContent { workspaceDraftEdited?() }
+    }
+
+    func startStreamDraftImport(into part: VaultDocument) -> Bool {
+        guard workspaceDraft != nil, progress == nil, !hasStreamComposition, editorMode(part) != .reading else { return false }
+        importing = part
+        progress = "正在为\(part.title)落盘附件"
+        return true
+    }
+
+    func endStreamDraftImport() {
+        importing = nil
+        progress = nil
+        loadAttachments()
+    }
+
+    func finishStreamDraft(_ result: VaultWorkspacePublication, attachmentIn part: VaultDocument? = nil) {
+        guard workspaceDraft?.entry.id == result.entry.id else { return }
+        // Promote in place: the native identity/selection/undo owner is not
+        // reinstalled or switched. Adopt CAS baselines for both files.
+        if let part, let insertion = result.attachmentEdit, insertion.insertedLinks > 0 {
+            let original = buffer(part).text
+            apply(insertion.body, to: part, selection: .init(location: insertion.caret, length: 0))
+            setCaret(.init(location: insertion.caret, length: 0), in: part)
+            if var edited = storedBuffer(part) {
+                edited.nativeEdit = MarkdownSourceEdit(expected: original,
+                    mutation: MarkdownTextMutation(range: insertion.editRange, replacement: insertion.insertion))
+                storeBuffer(edited, in: part)
+            }
+        }
+        for (role, baseline) in [(VaultDocument.requirement, result.requirement), (.prompt, result.prompt)] {
+            var current = storedBuffer(role) ?? EditorBuffer()
+            current.baseline = baseline
+            current.dirty = false
+            storeBuffer(current, in: role)
+        }
+        demand = result.entry.demand
+        workspaceDraft = nil
+        loadAttachments()
     }
 
     func streamReaders() -> [VaultDocument: StreamEditorBookmark] {
@@ -1075,7 +1153,7 @@ extension VaultSession {
 
     func prepareToLeaveStream() throws {
         try ensureIdle()
-        if materialEditors.values.flatMap({ $0 }).contains(where: { $0.view?.hasMarkedText() == true }) {
+        if hasStreamComposition {
             throw VaultError.invalid("请先完成或取消输入法组字，再切换需求。")
         }
         try flush()
@@ -1108,7 +1186,7 @@ extension VaultSession {
     }
 
     func streamDocumentID(_ part: VaultDocument, history: PromptVersion?) -> String? {
-        guard usesIntentStream, let store, let demand else { return nil }
+        guard usesIntentStream, let store, let demand = editorDemand else { return nil }
         let identity = streamDocumentIdentities[demand] ?? (demand.project + "/" + demand.name)
         return streamLibraryGeneration.uuidString + "|" + store.root.path + "|" + identity + "|" + part.rawValue +
             (history.map { "|V" + String($0.number) + "|" + $0.sha256 } ?? "")

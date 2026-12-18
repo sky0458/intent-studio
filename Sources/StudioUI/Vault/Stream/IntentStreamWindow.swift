@@ -82,7 +82,7 @@ public struct IntentStreamWindow: View {
         ToolbarItemGroup(placement: .primaryAction) {
             IconButton("在当前项目快速记录", "square.and.pencil") {
                 if workspace.index.projects.isEmpty { beginProject() }
-                else if let pane = workspace.focused { workspace.beginQuick(pane) }
+                else if let pane = workspace.focused { Task { await workspace.beginQuick(pane) } }
             }.keyboardShortcut("n", modifiers: [.command]).disabled(workspace.documents.store == nil)
             IconButton("独立资料库", "paperclip") { materials.toggle(workspace: workspace, theme: theme) }
                 .keyboardShortcut("l", modifiers: [.command, .shift]).disabled(workspace.documents.store == nil)
@@ -148,7 +148,7 @@ public struct IntentStreamWindow: View {
                         workspace.navigationWidth = 220; workspace.changed()
                     }).accessibilityLabel("调整项目导航宽度")
                 }
-                let available = max(250, geometry.size.width - (workspace.showNavigation ? workspace.navigationWidth + 6 : 0) - Double(max(0, workspace.panes.count - 1)) * 6)
+                let available = max(250, geometry.size.width - (workspace.showNavigation ? workspace.navigationWidth + StreamInsertionRail.separator : 0) - Double(max(0, workspace.panes.count - 1)) * StreamInsertionRail.separator)
                 if workspace.panes.isEmpty || workspace.index.projects.isEmpty {
                     VStack(spacing: StudioMetrics.regular) {
                         if workspace.loading { ProgressView("读取项目…") }
@@ -170,6 +170,8 @@ public struct IntentStreamWindow: View {
 
     private func lanes(available: Double, height: Double) -> some View {
         let sizes = workspace.fitWidths(available)
+        let order = workspace.panes.map(\.id)
+        let rail = StreamInsertionRail(order: order, widths: order.map { sizes[$0] ?? 255 })
         let overflowing = sizes.values.reduce(0, +) > available + 1
         return ScrollViewReader { proxy in
             ScrollView(.horizontal) {
@@ -189,6 +191,7 @@ public struct IntentStreamWindow: View {
                         }
                     }
                 }
+                .overlay(StreamLaneDropTarget(interaction: workspace.pointer, surface: .rail(rail)))
             }.scrollBounceBehavior(.basedOnSize)
                 .accessibilityIdentifier("intent-workspace-splits")
                 .onChange(of: workspace.activePane, initial: true) { _, selected in
@@ -259,7 +262,7 @@ public struct IntentStreamWindow: View {
                 .padding(StudioMetrics.tight)
                 .background(workspace.focused?.project == project.name ? StudioPalette.selectionWash : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .background(StreamLaneDragSource(interaction: workspace.pointer, source: .project(project.name), label: project.name))
-                .overlay(StreamLaneDropTarget(interaction: workspace.pointer, destination: .beforeProject(project.name)))
+                .overlay(StreamLaneDropTarget(interaction: workspace.pointer, surface: .navigator(project.name)))
                 .contextMenu {
                     if let focus = workspace.focused?.id {
                         Button("在左侧分屏打开", systemImage: "rectangle.lefthalf.inset.filled") { _ = workspace.split(project: project.name, beside: focus, after: false) }
@@ -339,7 +342,7 @@ struct StreamResizeHandle: View {
                 Rectangle().fill(StudioPalette.accent)
                     .frame(width: vertical ? 2 : nil, height: vertical ? nil : 2)
             }
-        }.frame(width: vertical ? 6 : nil, height: vertical ? nil : 6)
+        }.frame(width: vertical ? StreamInsertionRail.separator : nil, height: vertical ? nil : StreamInsertionRail.separator)
             .contentShape(Rectangle())
             .onHover { hovered = $0 }
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
@@ -395,7 +398,7 @@ private struct StreamWindowDialogs: ViewModifier {
             Button("好的", role: .cancel) { model.error = nil }
             if let affected = model.failureBuffer {
                 Button("复制未保存的\(affected.title)") { model.copyBuffer(affected); model.error = nil }
-                Button("重新载入…") { model.error = nil; discard = affected }
+                if model.demand != nil { Button("重新载入…") { model.error = nil; discard = affected } }
             }
         } message: { Text(model.error ?? "") }
         .confirmationDialog("放弃内存中的未保存编辑？",

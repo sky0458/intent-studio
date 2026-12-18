@@ -237,9 +237,9 @@ import SwiftUI
             vault.workspaceMaterialPage(project: projectNames[2], query: "", limit: 5).rows.isEmpty
 
         let empty = stage.panes[2]
-        stage.beginQuick(empty)
+        await stage.beginQuick(empty)
         let countBefore = stage.index.entries.count
-        report.zeroEmptyDrafts = !stage.saveQuick(empty, activate: false) && stage.index.entries.count == countBefore
+        report.zeroEmptyDrafts = !stage.saveQuick(empty) && stage.index.entries.count == countBefore
         stage.quickImport([.text("只有资料，没有标题或正文预填")], part: .prompt, into: empty)
         try await wait("无标题、仅附件的快速记录实际发布") {
             empty.quick == nil && stage.index.entries.count == countBefore + 1 && docs.demand?.project == empty.project &&

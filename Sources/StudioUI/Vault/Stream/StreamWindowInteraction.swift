@@ -8,25 +8,19 @@ enum StreamLaneSource: Equatable {
 }
 
 enum StreamLaneDestination: Equatable {
-    case pane(UUID)
+    case insertion(StreamLaneGap)
     case beforeProject(String)
 }
 
-enum StreamDropSide: CaseIterable {
-    case left, right
-    var after: Bool { self == .right }
-    var title: String { self == .left ? "左侧分屏" : "右侧分屏" }
+enum StreamDropSurface: Equatable {
+    case rail(StreamInsertionRail)
+    case navigator(String)
 }
 
 struct StreamEditorFocusStamp: Equatable {
     let pane: UUID
     let demand: String
     let selection: UUID
-}
-
-struct StreamQuickFocusStamp: Equatable {
-    let pane: UUID
-    let id: UUID
 }
 
 /// One event monitor scoped to the main content window. It never observes
@@ -41,21 +35,22 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
     private var monitor: Any?
     private var sources: [ObjectIdentifier: WeakView<StreamLaneDragSourceView>] = [:]
     private var targets: [ObjectIdentifier: WeakView<StreamLaneDropView>] = [:]
+    private var blanks: [ObjectIdentifier: WeakView<StreamTimelineBlankView>] = [:]
     private var press: Press?
     private var active: Ticket?
     private var liveSequence: Int?
     var isDragging: Bool { active != nil }
     var ownerWindow: NSWindow? { window }
     var pointerProbe: String {
-        "content=\(String(describing: content?.visibleWindowRect)); press=\(String(describing: press?.source?.source)); active=\(String(describing: active?.source)); "
-        + sources.values.compactMap(\.item).map { "\(String(describing: $0.source)) rect \($0.visibleWindowRect) ownWindow=\($0.window === window)" }.joined(separator: "; ")
+        "content=\(String(describing: content?.streamVisibleWindowRect)); press=\(String(describing: press?.source?.source)); active=\(String(describing: active?.source)); "
+        + sources.values.compactMap(\.item).map { "\(String(describing: $0.source)) rect \($0.streamVisibleWindowRect) ownWindow=\($0.window === window)" }.joined(separator: "; ")
     }
 
     private struct Press {
         let point: NSPoint
         weak var source: StreamLaneDragSourceView?
         let editor: StreamEditorFocusStamp?
-        let quick: StreamQuickFocusStamp?
+        weak var blank: StreamTimelineBlankView?
     }
 
     private struct Ticket {
@@ -105,6 +100,9 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
     }
     func unregister(_ view: StreamLaneDropView) { targets[ObjectIdentifier(view)] = nil }
 
+    func register(_ view: StreamTimelineBlankView) { blanks[ObjectIdentifier(view)] = WeakView(view) }
+    func unregister(_ view: StreamTimelineBlankView) { blanks[ObjectIdentifier(view)] = nil }
+
     /// NSEvents are delivered by AppKit in production. The headless
     /// diagnostics can inject a recorder at the one WindowServer boundary.
     func route(_ event: NSEvent, begin: (@MainActor (StreamLaneDragSourceView, NSDraggingItem, NSEvent) -> Void)? = nil) -> NSEvent? {
@@ -112,14 +110,16 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
         let point = event.locationInWindow
         switch event.type {
         case .leftMouseDown:
-            guard let content, content.visibleWindowRect.contains(point), active == nil else { press = nil; return event }
+            guard let content, content.streamVisibleWindowRect.contains(point), active == nil else { press = nil; return event }
             let found = sources.values.compactMap(\.item).first {
-                $0.window === window && $0.visibleWindowRect.contains(point) && $0.source != nil
+                $0.window === window && $0.streamVisibleWindowRect.contains(point) && $0.source != nil
             }
             // Record the outbound card now but actually fold it after the
             // click is delivered. Its height must not shift the click target.
-            press = .init(point: point, source: found, editor: workspace.externalEditor(at: point, window: window),
-                          quick: workspace.externalQuick(at: point, window: window))
+            let selectionKeys: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+            let blank = event.clickCount == 2 && event.modifierFlags.intersection(selectionKeys).isEmpty
+                ? blanks.values.compactMap(\.item).first { $0.window === window && $0.emptyWindowRect.contains(point) } : nil
+            press = .init(point: point, source: found, editor: workspace.externalEditor(at: point, window: window), blank: blank)
         case .leftMouseDragged:
             guard let press, let view = press.source, view.window === window, active == nil,
                   Self.distanceSquared(press.point, point) >= 25,
@@ -135,10 +135,19 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
         case .leftMouseUp:
             guard let press else { return event }
             self.press = nil
-            guard Self.distanceSquared(press.point, point) < 25, press.editor != nil || press.quick != nil else { return event }
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window, self.window === window, !isDragging else { return }
-                workspace.finishOutsideClick(editor: press.editor, quick: press.quick)
+            guard Self.distanceSquared(press.point, point) < 25 else { return event }
+            if event.clickCount == 2, let blank = press.blank, blank.emptyWindowRect.contains(point), let lane = blank.pane {
+                let vault = workspace.documents.store
+                Task { @MainActor [weak self, weak window] in
+                    guard let self, let window, ownerWindow === window, !isDragging, workspace.documents.store === vault,
+                          let pane = workspace.panes.first(where: { $0.id == lane }) else { return }
+                    await workspace.beginQuick(pane)
+                }
+            } else if let stamp = press.editor {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, self.window === window, !isDragging else { return }
+                    workspace.finishOutsideClick(editor: stamp)
+                }
             }
         default: break
         }
@@ -166,12 +175,10 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
         return item
     }
 
-    func operation(for destination: StreamLaneDestination, side: StreamDropSide) -> NSDragOperation {
+    func operation(for destination: StreamLaneDestination) -> NSDragOperation {
         guard let active, let workspace, workspace.documents.store === active.vault,
-              workspace.canDropLane(active.source, on: destination, after: side.after) else { return [] }
-        if case .pane = active.source { return .move }
-        if case .beforeProject = destination { return .move }
-        return .copy
+              let plan = workspace.laneDropPlan(active.source, destination) else { return [] }
+        return plan.isMove ? .move : .copy
     }
 
     func recognizes(_ drag: any NSDraggingInfo) -> Bool {
@@ -184,13 +191,13 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
     }
 
     @discardableResult
-    func drop(_ drag: any NSDraggingInfo, on destination: StreamLaneDestination, side: StreamDropSide) -> Bool {
-        guard recognizes(drag), let active, !operation(for: destination, side: side).isEmpty,
-              let workspace else { return false }
+    func drop(_ drag: any NSDraggingInfo, on destination: StreamLaneDestination) -> Bool {
+        guard recognizes(drag), let active, let workspace,
+              let plan = workspace.laneDropPlan(active.source, destination) else { return false }
         // Authenticate once, then consume. AppKit may send conclude / end
         // after the layout has already reflowed around the new split.
         endDrag()
-        return workspace.acceptLane(active.source, on: destination, after: side.after)
+        return workspace.applyLaneDrop(plan)
     }
 
     func endDrag() {
@@ -219,7 +226,7 @@ final class StreamWindowInteraction: NSObject, NSDraggingSource {
 extension NSView {
     /// Clipping matters when a pane header or a source row has been
     /// scrolled partly outside its native scroll view.
-    fileprivate var visibleWindowRect: NSRect {
+    var streamVisibleWindowRect: NSRect {
         let clipped = visibleRect.intersection(bounds)
         guard window != nil, !isHiddenOrHasHiddenAncestor, !clipped.isEmpty else { return .null }
         return convert(clipped, to: nil)
@@ -286,26 +293,58 @@ struct StreamLaneDragSource: NSViewRepresentable {
     }
 }
 
+struct StreamTimelineBlankRegion: NSViewRepresentable {
+    let interaction: StreamWindowInteraction
+    let pane: UUID
+
+    func makeNSView(context: Context) -> StreamTimelineBlankView { StreamTimelineBlankView() }
+    func updateNSView(_ view: StreamTimelineBlankView, context: Context) {
+        if view.interaction !== interaction { view.interaction?.unregister(view) }
+        view.interaction = interaction
+        view.pane = pane
+        interaction.register(view)
+    }
+    static func dismantleNSView(_ view: StreamTimelineBlankView, coordinator: ()) { view.interaction?.unregister(view) }
+}
+
+/// The tail marker is in the vertical scroll document. Its empty space
+/// extends to the actual clip bottom when the feed is shorter than a window.
+/// It is never a foreground responder and does not compete with controls.
+@MainActor final class StreamTimelineBlankView: NSView {
+    weak var interaction: StreamWindowInteraction?
+    var pane: UUID?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    var emptyWindowRect: NSRect {
+        guard let clip = enclosingScrollView?.contentView, window != nil else { return .null }
+        let marker = streamVisibleWindowRect
+        let viewport = clip.streamVisibleWindowRect
+        guard !marker.isNull, !viewport.isNull, marker.intersects(viewport) else { return .null }
+        return NSRect(x: viewport.minX, y: viewport.minY, width: viewport.width,
+                      height: min(viewport.maxY, marker.maxY) - viewport.minY)
+    }
+}
+
 struct StreamLaneDropTarget: NSViewRepresentable {
     let interaction: StreamWindowInteraction
-    let destination: StreamLaneDestination
+    let surface: StreamDropSurface
 
     func makeNSView(context: Context) -> StreamLaneDropView { StreamLaneDropView() }
     func updateNSView(_ view: StreamLaneDropView, context: Context) {
         if view.interaction !== interaction { view.interaction?.unregister(view) }
         view.interaction = interaction
-        view.destination = destination
+        view.surface = surface
         interaction.register(view)
     }
     static func dismantleNSView(_ view: StreamLaneDropView, coordinator: ()) { view.interaction?.unregister(view) }
 }
 
-/// The AppKit target covers the lane and receives actual native drag callbacks.
-/// Idle it is transparent to *all* normal hit testing and attachment drags.
+/// A single AppKit destination covers the whole horizontally scrolling rail.
+/// The other surface is for sidebar ordering only. Both are mouse-transparent
+/// while idle and never register for attachment types.
 @MainActor final class StreamLaneDropView: NSView {
     weak var interaction: StreamWindowInteraction?
-    var destination: StreamLaneDestination?
-    private(set) var highlighted: StreamDropSide?
+    var surface: StreamDropSurface?
+    private(set) var highlighted: StreamLaneDestination?
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
@@ -315,49 +354,54 @@ struct StreamLaneDropTarget: NSViewRepresentable {
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
+    var insertionSlots: [StreamInsertionRail.Slot] {
+        guard case .rail(let rail) = surface else { return [] }
+        return rail.slots(in: bounds, visible: visibleRect)
+    }
+
+    private var candidates: [(destination: StreamLaneDestination, box: NSRect, title: String?)] {
+        guard let surface, let interaction, interaction.isDragging else { return [] }
+        switch surface {
+        case .navigator(let project):
+            let destination = StreamLaneDestination.beforeProject(project)
+            let box = visibleRect.intersection(bounds)
+            return box.isEmpty || interaction.operation(for: destination).isEmpty ? [] : [(destination, box, nil)]
+        case .rail:
+            return insertionSlots.compactMap { slot in
+                let destination = StreamLaneDestination.insertion(slot.gap)
+                return interaction.operation(for: destination).isEmpty ? nil : (destination, slot.box, slot.gap.title)
+            }
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard interaction?.isDragging == true, let destination else { return nil }
-        if case .beforeProject = destination, interaction?.operation(for: destination, side: .left).isEmpty != false { return nil }
-        return super.hitTest(point)
+        let local = convert(point, from: superview)
+        return candidates.contains(where: { $0.box.contains(local) }) ? super.hitTest(point) : nil
     }
 
-    func paintBox(_ side: StreamDropSide) -> NSRect {
-        let shown = bounds.intersection(visibleRect)
-        guard !shown.isNull, let destination else { return .null }
-        if case .beforeProject = destination { return shown }
-        let width = min(shown.width / 2, min(150, max(76, shown.width * 0.34)))
-        return NSRect(x: side == .left ? shown.minX : shown.maxX - width,
-                      y: shown.minY, width: width, height: shown.height)
-    }
-
-    private func side(at drag: any NSDraggingInfo) -> StreamDropSide? {
-        guard let interaction, let destination, interaction.recognizes(drag) else { return nil }
+    private func destination(at drag: any NSDraggingInfo) -> StreamLaneDestination? {
+        guard interaction?.recognizes(drag) == true else { return nil }
         let point = convert(drag.draggingLocation, from: nil)
-        if case .beforeProject = destination {
-            return paintBox(.left).contains(point) ? .left : nil
-        }
-        return StreamDropSide.allCases.first {
-            paintBox($0).contains(point) && !interaction.operation(for: destination, side: $0).isEmpty
-        }
+        return candidates.first { $0.box.contains(point) }?.destination
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let next = side(at: sender)
+        let next = destination(at: sender)
         setHighlight(next)
-        guard let next, let destination else { return [] }
-        return interaction?.operation(for: destination, side: next) ?? []
+        guard let next else { return [] }
+        return interaction?.operation(for: next) ?? []
     }
     override func draggingExited(_ sender: (any NSDraggingInfo)?) { setHighlight(nil) }
-    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool { side(at: sender) != nil }
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool { destination(at: sender) != nil }
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        guard let next = side(at: sender), let destination else { return false }
-        return interaction?.drop(sender, on: destination, side: next) ?? false
+        guard let target = destination(at: sender) else { return false }
+        return interaction?.drop(sender, on: target) ?? false
     }
     override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) { setHighlight(nil) }
     override func wantsPeriodicDraggingUpdates() -> Bool { false }
 
-    private func setHighlight(_ value: StreamDropSide?) {
+    private func setHighlight(_ value: StreamLaneDestination?) {
         if highlighted != value { highlighted = value; needsDisplay = true }
     }
 
@@ -367,32 +411,33 @@ struct StreamLaneDropTarget: NSViewRepresentable {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let interaction, interaction.isDragging, let destination else { return }
-        if case .beforeProject = destination {
-            guard highlighted != nil else { return }
-            let rect = paintBox(.left)
-            NSColor.controlAccentColor.setFill()
-            NSBezierPath(rect: .init(x: rect.minX + 2, y: rect.minY + 1, width: max(0, rect.width - 4), height: 2)).fill()
-            return
-        }
-        for side in StreamDropSide.allCases where !interaction.operation(for: destination, side: side).isEmpty {
-            let box = paintBox(side).insetBy(dx: 5, dy: 6)
+        for candidate in candidates {
+            let selected = highlighted == candidate.destination
+            guard let title = candidate.title else {
+                guard selected else { continue }
+                let rect = candidate.box
+                NSColor.controlAccentColor.setFill()
+                NSBezierPath(rect: .init(x: rect.minX + 2, y: rect.minY + 1, width: max(0, rect.width - 4), height: 2)).fill()
+                continue
+            }
+            let inset = min(5, candidate.box.width / 4)
+            let box = candidate.box.insetBy(dx: inset, dy: 6)
             guard !box.isEmpty, box.intersects(dirtyRect) else { continue }
-            let selected = highlighted == side
-            let base = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
+            let base = NSBezierPath(roundedRect: box, xRadius: min(10, box.width / 2), yRadius: 10)
             NSColor.controlAccentColor.withAlphaComponent(selected ? 0.31 : 0.13).setFill()
             base.fill()
             NSColor.controlAccentColor.withAlphaComponent(selected ? 1 : 0.70).setStroke()
             base.lineWidth = selected ? 2.5 : 1.4
             base.stroke()
-            let width = min(box.width - 6, 102)
-            guard width > 0 else { continue }
+            let width = min(box.width - 6, 112)
+            guard width >= 55 else { continue }
             let chip = NSRect(x: box.midX - width / 2, y: box.midY - 14, width: width, height: 28)
             NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
             NSBezierPath(roundedRect: chip, xRadius: 7, yRadius: 7).fill()
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
-            (side.title as NSString).draw(in: chip.insetBy(dx: 2, dy: 5), withAttributes: [
+            paragraph.lineBreakMode = .byTruncatingTail
+            (title as NSString).draw(in: chip.insetBy(dx: 2, dy: 5), withAttributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .paragraphStyle: paragraph,
                 .foregroundColor: NSColor.labelColor
             ])

@@ -105,3 +105,26 @@ private func withWorkspace(_ run: (VaultStore, URL) throws -> Void) throws {
 private extension Collection {
     var single: Element? { count == 1 ? first : nil }
 }
+
+@Test func reservationPublishesOnceWithOneIdentityAndValidBaselines() throws {
+    try withWorkspace { vault, _ in
+        let project = try vault.createProject("共享布局")
+        let draft = VaultWorkspaceDraft(project: project.name)
+        #expect(try vault.demands(in: project.name).isEmpty)
+        #expect(throws: VaultError.self) { try vault.publishWorkspaceDraft(draft, requirement: "\n ", prompt: "") }
+        #expect(try vault.demands(in: project.name).isEmpty)
+        let before = "开头🧩选中尾部"
+        let selected = ("开头🧩选中尾部" as NSString).range(of: "选中")
+        let created = try vault.publishWorkspaceDraft(draft, requirement: "正文", prompt: before,
+                                                        imports: [.text("一个原件")], into: .prompt, at: selected)
+        #expect(created.entry.id == draft.entry.id && created.entry.demand == draft.entry.demand)
+        #expect(created.attachmentEdit?.editRange == NSRange(location: NSMaxRange(selected), length: 0))
+        #expect(created.prompt.value.hasPrefix("开头🧩选中\n") && created.prompt.value.hasSuffix("尾部"))
+        #expect(created.prompt == (try vault.read(.prompt, of: draft.entry.demand)))
+        #expect(created.requirement == (try vault.read(.requirement, of: draft.entry.demand)))
+        #expect(throws: VaultError.self) { try vault.publishWorkspaceDraft(draft, requirement: "不覆盖", prompt: "") }
+        #expect(try vault.streamIndex().entries.map(\.id) == [draft.entry.id])
+        #expect(try vault.save("更新正文", to: .requirement, of: draft.entry.demand, expecting: created.requirement).value == "更新正文")
+        #expect(try vault.streamVersionPage(of: draft.entry.demand).total == 0)
+    }
+}

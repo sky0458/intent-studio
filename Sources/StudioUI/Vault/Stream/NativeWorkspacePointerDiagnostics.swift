@@ -1,4 +1,5 @@
 import AppKit
+import MarkdownEngine
 import StudioCore
 import SwiftUI
 
@@ -28,6 +29,19 @@ import SwiftUI
         var conflictRetainsUnsavedBuffer = false
         var quickEmptyDiscard = false
         var quickRealDraftSavesAndFolds = false
+        var oneRailAcrossThreePanes = false
+        var oneInnerTargetFromBothSides = false
+        var adjacentNoOpRejected = false
+        var scrolledRailUsesPhysicalGaps = false
+        var singleFooterAndScrollDoNotCreate = false
+        var blankDoubleClickCreatesInThisPane = false
+        var nativeFirstWriteIsSameEditorPair = false
+        var creationSurvivesComposition = false
+        var firstWriteKeepsUndoAndCaret = false
+        var sharedModeChangesBoth = false
+        var tabsKeepNativePair = false
+        var firstAttachmentUsesSamePair = false
+        var failedCreationRetainsBoth = false
         var actualRightTargetWidth: Double = 0
         var method = "Non-visible AppKit window, actual SwiftUI-installed source/target views and hit testing, private pasteboard, synthetic NSEvents and NSDraggingInfo; stops before WindowServer starts a physical drag"
     }
@@ -66,19 +80,26 @@ import SwiftUI
                 if body() { return }
                 try await Task.sleep(for: .milliseconds(16))
             }
-            throw VaultError.damaged("等待窗口交互：\(label)")
+            let observed = view(StreamLaneDropView.self).filter { if case .rail = $0.surface { return true }; return false }
+            let clips = observed.map { ($0.bounds, $0.visibleRect, $0.insertionSlots.map(\.gap.index)) }
+            let empty = view(StreamTimelineBlankView.self).map { (String(describing: $0.pane), $0.emptyWindowRect) }
+            throw VaultError.damaged("等待窗口交互：\(label)，轨道 \(clips)，分屏 \(stage.panes.map { $0.project ?? "全部" })，留白 \(empty)，提示：\(docs.error ?? "")")
         }
         func middle(_ rect: NSRect) -> NSPoint { .init(x: rect.midX, y: rect.midY) }
-        func event(_ type: NSEvent.EventType, _ p: NSPoint, in target: NSWindow = window) throws -> NSEvent {
+        func event(_ type: NSEvent.EventType, _ p: NSPoint, in target: NSWindow = window, clicks: Int = 1) throws -> NSEvent {
             let made = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                          windowNumber: target.windowNumber, context: nil, eventNumber: 100,
-                                         clickCount: 1, pressure: 1)
+                                         clickCount: clicks, pressure: 1)
             guard let made, made.window === target else { throw VaultError.damaged("测试事件未归指定的非前台窗口") }
             return made
         }
-        func click(_ point: NSPoint, in target: NSWindow = window) throws {
-            _ = stage.pointer.route(try event(.leftMouseDown, point, in: target))
-            _ = stage.pointer.route(try event(.leftMouseUp, point, in: target))
+        func click(_ point: NSPoint, in target: NSWindow = window, count: Int = 1) throws {
+            _ = stage.pointer.route(try event(.leftMouseDown, point, in: target, clicks: count))
+            _ = stage.pointer.route(try event(.leftMouseUp, point, in: target, clicks: count))
+        }
+        func raf(_ width: CGFloat) {
+            window.setContentSize(.init(width: width, height: 650))
+            host.frame.size = .init(width: width, height: 650)
         }
         @MainActor func drag(_ source: StreamLaneSource) throws -> PrivateWorkspaceDrag {
             guard let marker = view(StreamLaneDragSourceView.self).first(where: { $0.source == source && !$0.visibleRect.isEmpty }) else {
@@ -109,14 +130,22 @@ import SwiftUI
             try need(report.nativeMouseThreshold && report.nativeDragItem, "原生鼠标阈值与剪贴板载荷")
             return PrivateWorkspaceDrag(board: board, source: stage.pointer, window: window)
         }
-        func target(_ lane: IntentStreamModel) throws -> StreamLaneDropView {
-            guard let view = view(StreamLaneDropView.self).first(where: { $0.destination == .pane(lane.id) }) else {
-                throw VaultError.damaged("缺少实际已挂载的 NSView 分屏接收区")
-            }
-            return view
+        func rails() -> [StreamLaneDropView] {
+            view(StreamLaneDropView.self).filter { if case .rail = $0.surface { return true }; return false }
         }
-        func sampledTint(_ target: StreamLaneDropView, side: StreamDropSide) -> CGFloat? {
-            let region = target.paintBox(side)
+        func target() throws -> StreamLaneDropView {
+            let list = rails()
+            guard list.count == 1, let rail = list.first else { throw VaultError.damaged("实际主视图应只有一个原生轨道接收区") }
+            return rail
+        }
+        func slot(_ index: Int, in target: StreamLaneDropView) throws -> StreamInsertionRail.Slot {
+            guard let found = target.insertionSlots.first(where: { $0.gap.index == index }) else {
+                throw VaultError.damaged("当前原生裁剪区找不到插槽 \(index)：\(target.insertionSlots)")
+            }
+            return found
+        }
+        func sampledTint(_ target: StreamLaneDropView, index: Int) throws -> CGFloat? {
+            let region = try slot(index, in: target).box
             let bounds = target.bounds
             let width = max(1, Int(ceil(bounds.width))), height = max(1, Int(ceil(bounds.height)))
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
@@ -131,10 +160,13 @@ import SwiftUI
             let point = NSPoint(x: region.minX + 14, y: region.minY + region.height * 0.23)
             return bitmap.colorAt(x: min(width - 1, Int(point.x)), y: min(height - 1, Int(point.y)))?.alphaComponent
         }
-        func land(_ drag: PrivateWorkspaceDrag, on target: StreamLaneDropView, _ side: StreamDropSide) -> Bool {
-            drag.draggingLocation = target.convert(middle(target.paintBox(side)), to: nil)
+        func land(_ drag: PrivateWorkspaceDrag, on target: StreamLaneDropView, _ index: Int) throws -> Bool {
+            drag.draggingLocation = target.convert(middle(try slot(index, in: target).box), to: nil)
             guard !target.draggingEntered(drag).isEmpty, target.prepareForDragOperation(drag) else { return false }
             return target.performDragOperation(drag)
+        }
+        func blank(_ pane: IntentStreamModel) -> NSRect {
+            view(StreamTimelineBlankView.self).first(where: { $0.pane == pane.id })?.emptyWindowRect ?? .null
         }
         func text(_ name: String) -> NSTextView? {
             view(NSTextView.self).first { $0.accessibilityIdentifier() == "vault-editor-" + name }
@@ -143,24 +175,25 @@ import SwiftUI
         try await wait("主窗口指针监视与项目加载") { stage.pointer.ownerWindow === window && stage.index.projects.count == 3 && stage.focused != nil }
         await stage.openProject(alpha.project)
         guard let a = stage.focused else { throw VaultError.missing }
-        try await wait("甲项目接收区") { view(StreamLaneDropView.self).contains { $0.destination == .pane(a.id) } }
-        let initialTarget = try target(a)
-        let rightLocal = middle(initialTarget.paintBox(.right))
+        try await wait("主区唯一原生落点轨道") { rails().first?.insertionSlots.count == 2 }
+        let initialTarget = try target()
+        let initialRight = try slot(1, in: initialTarget)
+        let rightLocal = middle(initialRight.box)
         let rightWindow = initialTarget.convert(rightLocal, to: nil)
         report.nativeDropRegistration = initialTarget.registeredDraggedTypes.contains(StreamWindowInteraction.laneType)
         report.idleDropPassesMouse = initialTarget.hitTest(initialTarget.convert(rightLocal, to: initialTarget.superview)) == nil
         let started = try drag(.project(beta.project))
-        report.actualRightTargetWidth = initialTarget.paintBox(.right).width
-        report.edgeGeometry = initialTarget.paintBox(.left).width >= 75 && report.actualRightTargetWidth >= 75 &&
-            !initialTarget.paintBox(.left).intersects(initialTarget.paintBox(.right))
+        report.actualRightTargetWidth = initialRight.box.width
+        let initialLeft = try slot(0, in: initialTarget).box
+        report.edgeGeometry = initialLeft.width >= 75 && report.actualRightTargetWidth >= 75 && !initialLeft.intersects(initialRight.box)
         let hit = host.hitTest(host.superview?.convert(rightWindow, from: nil) ?? rightWindow)
         report.rightHitTest = hit === initialTarget || (hit?.isDescendant(of: initialTarget) == true)
         try need(report.nativeDropRegistration && report.idleDropPassesMouse && report.edgeGeometry, "空闲透传、真实注册及宽落区")
         try need(report.rightHitTest, "主 NSHostingView 未路由到右侧原生接收区；实际命中 \(String(describing: hit))")
-        let available = sampledTint(initialTarget, side: .right) ?? 0
+        let available = try sampledTint(initialTarget, index: 1) ?? 0
         started.draggingLocation = rightWindow
-        try need(initialTarget.draggingEntered(started) == .copy && initialTarget.highlighted == .right, "右侧初次进入")
-        let hovered = sampledTint(initialTarget, side: .right) ?? 0
+        try need(initialTarget.draggingEntered(started) == .copy && initialTarget.highlighted == .insertion(initialRight.gap), "右侧初次进入")
+        let hovered = try sampledTint(initialTarget, index: 1) ?? 0
         report.feedbackActuallyPainted = available > 0.07 && hovered - available > 0.10
         try need(report.feedbackActuallyPainted, "右侧提示没有绘制真实像素（候选 \(available)，命中 \(hovered)）")
         initialTarget.draggingExited(started)
@@ -168,30 +201,72 @@ import SwiftUI
         started.draggingSource = nil
         report.badSourceRefused = initialTarget.draggingUpdated(started).isEmpty && !initialTarget.performDragOperation(started)
         started.draggingSource = stage.pointer
-        report.rightDropCreatesNarrowSplit = land(started, on: initialTarget, .right) && stage.panes.map(\.project) == [alpha.project, beta.project]
+        report.rightDropCreatesNarrowSplit = try land(started, on: initialTarget, 1) && stage.panes.map(\.project) == [alpha.project, beta.project]
             && stage.allowedSplits == 2 && !stage.pointer.isDragging
         try need(report.rightDropCreatesNarrowSplit, "窄窗口竟未接受显式第二屏")
         try await wait("窄窗自动露出刚放下的分屏") {
-            guard let b = stage.panes.last, let view = try? target(b) else { return false }
-            let local = middle(view.visibleRect.intersection(view.bounds))
-            return view.visibleRect.intersection(view.bounds).width >= 100 && view.convert(local, to: nil).x <= window.contentLayoutRect.maxX
+            guard let b = stage.panes.last, let clip = b.viewport.scrollView?.contentView else { return false }
+            let shown = clip.streamVisibleWindowRect
+            return shown.width >= 100 && shown.maxX <= host.bounds.maxX + 1
         }
         report.selectedSplitVisible = true
 
-        window.setContentSize(.init(width: 1200, height: 650))
-        host.frame.size = .init(width: 1200, height: 650)
-        try await wait("展开窗口并显示两屏") { stage.width > 1050 && stage.allowedSplits >= 3 }
+        raf(1200)
+        try await wait("展开窗口并显示两屏") { stage.width > 1050 && stage.allowedSplits >= 3 && rails().first?.insertionSlots.count == 3 }
         guard let b = stage.panes.last else { throw VaultError.missing }
-        let divider = try target(a)
         let paneDrag = try drag(.pane(b.id))
-        report.leftDropReorders = land(paneDrag, on: divider, .left) && stage.panes.first === b
+        report.leftDropReorders = try land(paneDrag, on: target(), 0) && stage.panes.first === b
         try need(report.leftDropReorders, "原生标题拖动不能向左排序")
+        try await wait("换序后目标身份已刷新") { rails().first?.insertionSlots.first?.gap.trailing == b.id }
         let cancelled = try drag(.project("丙项目"))
         stage.pointer.endDrag()
-        report.cancelledDragStale = !land(cancelled, on: divider, .left) && !stage.pointer.isDragging && stage.panes.count == 2
+        report.cancelledDragStale = try !land(cancelled, on: target(), 0) && !stage.pointer.isDragging && stage.panes.count == 2
         let left = try drag(.project("丙项目"))
-        report.leftDropCreatesSplit = land(left, on: try target(b), .left)
+        report.leftDropCreatesSplit = try land(left, on: target(), 0)
             && stage.panes.compactMap(\.project) == ["丙项目", beta.project, alpha.project]
+        try need(report.leftDropCreatesSplit, "左侧插入从更新后的轨道命中")
+        try await wait("三列只形成四个可见插槽") { rails().first?.insertionSlots.count == 4 }
+        let all = try target()
+        let slots = all.insertionSlots
+        report.oneRailAcrossThreePanes = rails().count == 1 && slots.map(\.gap.index) == [0, 1, 2, 3]
+            && zip(slots, slots.dropFirst()).allSatisfy { !$0.box.intersects($1.box) }
+        let sharedGap = try slot(1, in: all)
+        let across = try drag(.pane(a.id))
+        for delta in [-10.0, 10.0] {
+            let point = all.convert(.init(x: sharedGap.box.midX + delta, y: sharedGap.box.midY), to: nil)
+            across.draggingLocation = point
+            let candidate = host.hitTest(host.superview?.convert(point, from: nil) ?? point)
+            try need(candidate === all && all.draggingUpdated(across) == .move && all.highlighted == .insertion(sharedGap.gap),
+                     "共享边界的左右不能指向不同的接收区或结果")
+        }
+        report.oneInnerTargetFromBothSides = try land(across, on: all, 1) && stage.panes[1] === a && stage.panes.count == 3
+        try await wait("轨道顺序刷新") { rails().first?.insertionSlots.map(\.gap.trailing).dropLast().compactMap { $0 } == stage.panes.map(\.id) }
+        let noOp = try drag(.project(alpha.project))
+        report.adjacentNoOpRejected = try !land(noOp, on: target(), 1) && !land(noOp, on: target(), 2)
+            && stage.panes[1] === a && stage.panes.count == 3
+        stage.pointer.endDrag()
+        raf(690)
+        try await wait("三列缩窄后在真实横向裁剪区滚动") {
+            guard let rail = rails().first, let clip = rail.enclosingScrollView?.contentView else { return false }
+            return stage.width < 740 && rail.bounds.width - clip.bounds.width > 200
+        }
+        let clipped = try target()
+        guard let scroller = clipped.enclosingScrollView else { throw VaultError.missing }
+        func railTo(_ offset: CGFloat) {
+            let clip = scroller.contentView
+            clip.scroll(to: clip.constrainBoundsRect(.init(x: offset, y: clip.bounds.minY, width: clip.bounds.width, height: clip.bounds.height)).origin)
+            scroller.reflectScrolledClipView(clip)
+            host.layoutSubtreeIfNeeded()
+        }
+        railTo(0)
+        let firstGaps = clipped.insertionSlots
+        railTo(clipped.bounds.maxX - scroller.contentView.bounds.width)
+        let finalGaps = clipped.insertionSlots
+        report.scrolledRailUsesPhysicalGaps = firstGaps.map(\.gap.index).contains(0) && !firstGaps.map(\.gap.index).contains(3)
+            && !finalGaps.map(\.gap.index).contains(0) && finalGaps.map(\.gap.index).contains(3)
+            && finalGaps.allSatisfy { $0.gap.belongs(to: stage.panes.map(\.id)) }
+        raf(1200)
+        try await wait("回到三列完整可视") { rails().first?.insertionSlots.count == 4 }
 
         guard let entry = stage.index.entries.first(where: { $0.demand == alpha }) else { throw VaultError.missing }
         a.go(to: entry.id)
@@ -204,6 +279,10 @@ import SwiftUI
         let inner = prompt.convert(middle(prompt.visibleRect.intersection(prompt.bounds)), to: nil)
         try need(a.viewport.contains(inner, in: window, marker: "demand:" + entry.id), "Prompt 没真实落在所编辑节点的可见区内")
         try click(inner)
+        let wordClickDown = try event(.leftMouseDown, inner, clicks: 2)
+        let wordClickUp = try event(.leftMouseUp, inner, clicks: 2)
+        try need(stage.pointer.route(wordClickDown) === wordClickDown && stage.pointer.route(wordClickUp) === wordClickUp,
+                 "内容区双击应原样交给 NSTextView，不进入快速记录")
         window.makeFirstResponder(prompt)
         await Task.yield()
         report.editorInnerSwitchStaysOpen = a.mountedID == entry.id && text("需求正文") === body
@@ -241,21 +320,120 @@ import SwiftUI
         try docs.installExternalReplacement(.prompt)
         docs.error = nil
         await a.closeEditor()
+        try await wait("找到当前列的真实留白和相邻列") { !blank(a).isNull && !blank(b).isNull }
         let number = stage.index.entries.count
-        stage.beginQuick(a)
-        try await wait("空着的快速记录显示") { a.quick != nil && view(NSTextView.self).contains { $0.accessibilityLabel()?.contains("快速记录") == true } }
+        let emptyPoint = middle(blank(a))
+        try click(emptyPoint)
+        try click(.init(x: emptyPoint.x, y: blank(a).minY - 8), count: 2)
+        _ = stage.pointer.route(try event(.leftMouseDown, emptyPoint, clicks: 2))
+        _ = stage.pointer.route(try event(.leftMouseDragged, .init(x: emptyPoint.x + 30, y: emptyPoint.y), clicks: 2))
+        _ = stage.pointer.route(try event(.leftMouseUp, .init(x: emptyPoint.x + 30, y: emptyPoint.y), clicks: 2))
+        await Task.yield()
+        report.singleFooterAndScrollDoNotCreate = a.quick == nil && b.quick == nil && stage.index.entries.count == number
+        a.chooseEditorLayout(.columns)
+        a.editorFraction = 0.63
+        a.chooseDisplayMode(.source)
+        stage.focus(b)
+        try click(emptyPoint, count: 2)
+        try await wait("双击真实留白应在原分屏生成同一款原生编辑器") { a.quick != nil && text("需求正文") != nil && text("Prompt") != nil }
+        guard let draft = a.quick, let neverSavedBody = text("需求正文") else { throw VaultError.missing }
+        report.blankDoubleClickCreatesInThisPane = stage.activePane == a.id && draft.entry.demand.project == alpha.project
+            && b.quick == nil && stage.index.entries.count == number
         try click(outside)
-        try await wait("空的快速记录在外部点击后收起") { a.quick == nil }
+        try await wait("空白快速记录收起且没写盘") { a.quick == nil && a.mountedID == nil }
         report.quickEmptyDiscard = try vault.streamIndex().entries.count == number
-        stage.beginQuick(a)
-        try await wait("另一条快速记录实际出现") { a.quick != nil && view(NSTextView.self).contains { $0.accessibilityLabel() == "需求正文快速记录" } }
-        let quick = view(NSTextView.self).first { $0.accessibilityLabel() == "需求正文快速记录" }
-        guard let quick else { throw VaultError.missing }
-        quick.insertText("实际快速输入，失焦保存但别重新展开", replacementRange: .init(location: 0, length: 0))
+        try need(neverSavedBody.window == nil || text("需求正文") == nil, "空稿退出没有拆下原生编辑器")
+
+        try await wait("关闭空稿后仍可在同一真实留白快速打开") { !blank(a).isNull }
+        try click(middle(blank(a)), count: 2)
+        try await wait("真实快速记录再次挂载") { a.quick != nil && text("需求正文") != nil && text("Prompt") != nil }
+        guard let fresh = a.quick, let newBody = text("需求正文"), let newPrompt = text("Prompt") else { throw VaultError.missing }
+        let originalBodyFrame = newBody.enclosingScrollView?.streamVisibleWindowRect ?? .null
+        let originalPromptFrame = newPrompt.enclosingScrollView?.streamVisibleWindowRect ?? .null
+        let compositionAt = NSRange(location: 0, length: 0)
+        window.makeFirstResponder(newBody)
+        newBody.setMarkedText("zhong", selectedRange: .init(location: 5, length: 0), replacementRange: compositionAt)
         try click(outside)
-        try await wait("有效快速记录由指针收起而不是重开编辑区") { a.quick == nil && stage.index.entries.count == number + 1 }
-        let quickEntry = try vault.streamIndex().entries.first { $0.title == nil && $0.demand.project == alpha.project }
-        report.quickRealDraftSavesAndFolds = try quickEntry.map { try vault.read(.requirement, of: $0.demand).value.hasPrefix("实际快速输入") } == true && a.mountedID == nil
+        try await Task.sleep(for: .milliseconds(410))
+        report.creationSurvivesComposition = try newBody.hasMarkedText() && docs.workspaceDraft == fresh && vault.streamIndex().entries.count == number
+        newBody.insertText("中", replacementRange: newBody.markedRange())
+        newBody.unmarkText()
+        docs.error = nil
+        window.makeFirstResponder(newPrompt)
+        newPrompt.insertText("第一份 Prompt", replacementRange: .init(location: 0, length: 0))
+        newPrompt.breakUndoCoalescing()
+        let caret = newPrompt.selectedRange()
+        try await wait("首字自动保存不替换原生编辑器") { a.quick == nil && docs.demand == fresh.entry.demand && stage.index.entry(fresh.entry.id) != nil }
+        let savedBodyFrame = newBody.enclosingScrollView?.streamVisibleWindowRect ?? .null
+        let savedPromptFrame = newPrompt.enclosingScrollView?.streamVisibleWindowRect ?? .null
+        report.nativeFirstWriteIsSameEditorPair = try text("需求正文") === newBody && text("Prompt") === newPrompt
+            && a.mountedID == fresh.entry.id && a.editorLayout == .columns && a.editorFraction == 0.63
+            && originalBodyFrame.maxX < originalPromptFrame.minX && savedBodyFrame.maxX < savedPromptFrame.minX
+            && abs(originalBodyFrame.width - savedBodyFrame.width) < 1 && abs(originalPromptFrame.width - savedPromptFrame.width) < 1
+            && docs.editorMode(.requirement) == .source && docs.editorMode(.prompt) == .source
+            && vault.read(.requirement, of: fresh.entry.demand).value == "中"
+        let sameUndo = newPrompt.undoManager?.canUndo == true && newPrompt.selectedRange() == caret && window.firstResponder === newPrompt
+        newPrompt.undoManager?.undo()
+        report.firstWriteKeepsUndoAndCaret = sameUndo && newPrompt.string.isEmpty && newBody.string == "中"
+        newPrompt.undoManager?.redo()
+        a.chooseDisplayMode(.reading)
+        try await wait("一处展示调整两区同时只读") { !newBody.isEditable && !newPrompt.isEditable }
+        a.chooseDisplayMode(.live)
+        try await wait("一处展示调整两区同时可写") { newBody.isEditable && newPrompt.isEditable }
+        report.sharedModeChangesBoth = try text("需求正文") === newBody && text("Prompt") === newPrompt
+            && docs.editorMode(.requirement) == .live && docs.editorMode(.prompt) == .live
+            && vault.streamVersionPage(of: fresh.entry.demand).total == 0
+        a.chooseEditorLayout(.tabs)
+        a.showPart(.requirement)
+        try await wait("标签下只露出正文") { !(newBody.enclosingScrollView?.streamVisibleWindowRect.isNull ?? true) &&
+            (newPrompt.enclosingScrollView?.streamVisibleWindowRect.isNull ?? true) }
+        a.showPart(.prompt)
+        try await wait("切标签仍是同一原生 Prompt") { !(newPrompt.enclosingScrollView?.streamVisibleWindowRect.isNull ?? true) &&
+            (newBody.enclosingScrollView?.streamVisibleWindowRect.isNull ?? true) }
+        report.tabsKeepNativePair = text("需求正文") === newBody && text("Prompt") === newPrompt && a.part == .prompt
+        try click(outside)
+        try await wait("落盘后折叠浏览") { a.mountedID == nil }
+        let fromDisk = try vault.streamEntry(for: fresh.entry.demand)
+        _ = await a.activate(fromDisk, part: .prompt)
+        try await wait("浏览记录再进入依旧标签和展示模式") { text("Prompt")?.string == "第一份 Prompt" }
+        report.tabsKeepNativePair = report.tabsKeepNativePair && a.editorLayout == .tabs
+            && a.editorFraction == 0.63 && a.displayMode == .live
+        try click(outside)
+        try await wait("重新折叠后看得到留白") { a.mountedID == nil && !blank(a).isNull }
+
+        a.chooseEditorLayout(.stacked)
+        try click(middle(blank(a)), count: 2)
+        try await wait("可以从真正的空白开始再记录一份") { a.quick != nil && text("需求正文") != nil }
+        guard let obstruction = a.quick, let blockedBody = text("需求正文"), let blockedPrompt = text("Prompt") else { throw VaultError.missing }
+        let directory = root.appending(path: obstruction.entry.demand.project).appending(path: VaultStore.intentsFolder)
+            .appending(path: obstruction.entry.demand.name)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        blockedBody.insertText("待保存的正文", replacementRange: compositionAt)
+        blockedPrompt.insertText("待保存的 Prompt", replacementRange: compositionAt)
+        try click(outside)
+        try await wait("同 ID 冲突时不能折叠未写入的记录") { docs.error != nil && a.quick == obstruction }
+        report.failedCreationRetainsBoth = a.mountedID == obstruction.entry.id && blockedBody.string == "待保存的正文"
+            && blockedPrompt.string == "待保存的 Prompt" && stage.index.entry(obstruction.entry.id) == nil
+        try FileManager.default.removeItem(at: directory) // this fixture created this exact empty obstruction above
+        docs.error = nil
+        try click(outside)
+        try await wait("冲突解除后失焦可安全保存记录且不重开") { a.mountedID == nil && stage.index.entry(obstruction.entry.id) != nil }
+        report.quickRealDraftSavesAndFolds = try vault.read(.requirement, of: obstruction.entry.demand).value == "待保存的正文"
+            && vault.read(.prompt, of: obstruction.entry.demand).value == "待保存的 Prompt"
+            && vault.streamVersionPage(of: obstruction.entry.demand).total == 0
+        try await wait("附件优先记录有自己的尾部留白") { !blank(b).isNull }
+        try click(middle(blank(b)), count: 2)
+        try await wait("同一对 TextKit 2 支持首个附件") { b.quick != nil && text("Prompt") != nil }
+        guard let attached = b.quick, let attachPrompt = text("Prompt") else { throw VaultError.missing }
+        let fixture = root.appending(path: "合成材料 (空格).txt")
+        try Data("首个附件，没有文本预填".utf8).write(to: fixture, options: .atomic)
+        board.clearContents()
+        try need(board.writeObjects([fixture as NSURL]), "无法为试验写私有文件剪贴板")
+        try need(MarkdownEditorAccess.routeAttachmentPaste(board, to: attachPrompt), "原生 Prompt 不接收首个附件")
+        try await wait("文件粘贴原位发布而非销毁 TextKit") { docs.demand == attached.entry.demand &&
+            attachPrompt.string.contains("../../../.intent-studio-originals/") && docs.progress == nil }
+        report.firstAttachmentUsesSamePair = try text("Prompt") === attachPrompt && b.mountedID == attached.entry.id
+            && vault.read(.requirement, of: attached.entry.demand).value.isEmpty && vault.read(.prompt, of: attached.entry.demand).value == attachPrompt.string
 
         let result = root.appending(path: "workspace-pointer-native.json")
         let json = JSONEncoder()
@@ -265,7 +443,12 @@ import SwiftUI
         try need(report.hoverClearsOnExit && report.badSourceRefused && report.cancelledDragStale &&
                  report.leftDropCreatesSplit && report.editorInnerSwitchStaysOpen && report.otherWindowKeepsEditor &&
                  report.outsideSavesBothWithoutVersion && report.imeRetainsNativeBuffer && report.conflictRetainsUnsavedBuffer &&
-                 report.quickEmptyDiscard && report.quickRealDraftSavesAndFolds, "见 workspace-pointer-native.json")
+                 report.quickEmptyDiscard && report.quickRealDraftSavesAndFolds && report.oneRailAcrossThreePanes &&
+                 report.oneInnerTargetFromBothSides && report.adjacentNoOpRejected && report.scrolledRailUsesPhysicalGaps &&
+                 report.singleFooterAndScrollDoNotCreate && report.blankDoubleClickCreatesInThisPane &&
+                 report.nativeFirstWriteIsSameEditorPair && report.creationSurvivesComposition && report.firstWriteKeepsUndoAndCaret &&
+                 report.sharedModeChangesBoth && report.tabsKeepNativePair && report.firstAttachmentUsesSamePair &&
+                 report.failedCreationRetainsBoth, "见 workspace-pointer-native.json")
     }
 }
 
